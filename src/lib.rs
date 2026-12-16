@@ -100,15 +100,13 @@ pub fn sort<T: RadixKey>(v: &mut [T]) {
     // CPU feature check show up.
     let n = v.len();
     if n <= SMALL {
-        if n < 8 {
-            network_sort(v);
-        } else if !v.windows(2).all(|w| w[0].key() <= w[1].key()) {
+        if n < 8 || !small_runs(v) {
             network_sort(v);
         }
         return;
     }
-    if T::BYTES > 1 && n < MERGE_MIN {
-        return v.sort_unstable();
+    if T::BYTES > 1 && n <= MID_MAX {
+        return mid_sort(v);
     }
     match prelude(v) {
         Plan::Done => {}
@@ -153,6 +151,200 @@ enum Plan {
     Wide(usize),
 }
 
+/// Largest length sorted by networks and merges alone.
+const MID_MAX: usize = 128;
+
+/// True if `v` (at most MID_MAX keys) needed only a scan to sort: it was
+/// ascending, descending, or ascending then descending (organ pipe).
+/// Otherwise returns false with `v` untouched.
+#[inline(always)]
+fn sorted_by_runs<T: RadixKey>(v: &mut [T]) -> bool {
+    let n = v.len();
+    let mut p = 1;
+    while p + 8 <= n {
+        let w = &v[p - 1..p + 8];
+        if !((w[0] <= w[1]) & (w[1] <= w[2]) & (w[2] <= w[3]) & (w[3] <= w[4])
+            & (w[4] <= w[5]) & (w[5] <= w[6]) & (w[6] <= w[7]) & (w[7] <= w[8]))
+        {
+            break;
+        }
+        p += 8;
+    }
+    if p + 8 > n && n >= 9 {
+        // The last few pairs in one block that overlaps the previous one.
+        let w = &v[n - 9..];
+        if (w[0] <= w[1]) & (w[1] <= w[2]) & (w[2] <= w[3]) & (w[3] <= w[4])
+            & (w[4] <= w[5]) & (w[5] <= w[6]) & (w[6] <= w[7]) & (w[7] <= w[8])
+        {
+            return true;
+        }
+    }
+    while p < n && v[p - 1] <= v[p] {
+        p += 1;
+    }
+    if p == n {
+        return true;
+    }
+    let mut q = p;
+    while q + 8 <= n {
+        let w = &v[q - 1..q + 8];
+        if !((w[0] >= w[1]) & (w[1] >= w[2]) & (w[2] >= w[3]) & (w[3] >= w[4])
+            & (w[4] >= w[5]) & (w[5] >= w[6]) & (w[6] >= w[7]) & (w[7] >= w[8]))
+        {
+            break;
+        }
+        q += 8;
+    }
+    if q + 8 > n && n >= 9 {
+        let w = &v[n - 9..];
+        if (w[0] >= w[1]) & (w[1] >= w[2]) & (w[2] >= w[3]) & (w[3] >= w[4])
+            & (w[4] >= w[5]) & (w[5] >= w[6]) & (w[6] >= w[7]) & (w[7] >= w[8])
+        {
+            q = n;
+        }
+    }
+    while q < n && v[q - 1] >= v[q] {
+        q += 1;
+    }
+    if q != n {
+        return false;
+    }
+    if p == 1 {
+        v.reverse();
+        return true;
+    }
+    let mut space = [std::mem::MaybeUninit::<T>::uninit(); MID_MAX];
+    // SAFETY: the first n slots are written here, before any is read.
+    let buf = unsafe {
+        std::ptr::copy_nonoverlapping(v.as_ptr(), space.as_mut_ptr() as *mut T, n);
+        std::slice::from_raw_parts_mut(space.as_mut_ptr() as *mut T, n)
+    };
+    let half = n / 2;
+    if p == half || p == half + 1 {
+        // The peak is in the middle: turn the second half round and the
+        // two-ended merge applies.
+        buf[half..].reverse();
+        merge_halves(buf, v);
+        return true;
+    }
+    // An up-then-down sequence merges from the outside in: the smallest
+    // remaining key is always at one of the two ends.
+    let (mut i, mut j) = (0usize, n - 1);
+    for out in v.iter_mut() {
+        // SAFETY: i <= j < n until the last key is taken.
+        let (a, b) = unsafe { (*buf.get_unchecked(i), *buf.get_unchecked(j)) };
+        let left = a <= b;
+        *out = if left { a } else { b };
+        i += left as usize;
+        j = j.wrapping_sub(!left as usize);
+    }
+    true
+}
+
+dispatch!(fn small_runs = sorted_by_runs [T: RadixKey] [T] (v: &mut [T]) -> bool);
+
+/// Merges the sorted halves `src[..n / 2]` and `src[n / 2..]` into `dst`,
+/// working from both ends at once: two independent chains, no branches.
+#[inline(always)]
+fn merge_halves<T: RadixKey>(src: &[T], dst: &mut [T]) {
+    let n = src.len();
+    assert!(dst.len() == n);
+    let half = n / 2;
+    let (mut l, mut r) = (0usize, half);
+    let (mut lb, mut rb) = (half as isize - 1, n as isize - 1);
+    for k in 0..half {
+        // SAFETY: after k < half steps in each direction, neither direction
+        // can have used up a run, since both runs hold at least `half` keys.
+        unsafe {
+            let (a, b) = (*src.get_unchecked(l), *src.get_unchecked(r));
+            let right = b < a;
+            *dst.get_unchecked_mut(k) = if right { b } else { a };
+            l += !right as usize;
+            r += right as usize;
+            let (a, b) = (*src.get_unchecked(lb as usize), *src.get_unchecked(rb as usize));
+            let left = a > b;
+            *dst.get_unchecked_mut(n - 1 - k) = if left { a } else { b };
+            lb -= left as isize;
+            rb -= !left as isize;
+        }
+    }
+    if n % 2 == 1 {
+        dst[half] = if l as isize <= lb { src[l] } else { src[r] };
+    }
+}
+
+/// 33..=MID_MAX keys without structure: networks on two or four parts, then
+/// two-ended merges.
+#[inline(always)]
+fn network_merge<T: RadixKey>(v: &mut [T]) {
+    let n = v.len();
+    let mut buf = [v[0]; MID_MAX];
+    let buf = &mut buf[..n];
+    let half = n / 2;
+    if n <= 48 {
+        // Above this, four short networks beat two long ones.
+        buf.copy_from_slice(v);
+        network_sort(&mut buf[..half]);
+        network_sort(&mut buf[half..]);
+    } else {
+        let (a, b) = v.split_at_mut(half);
+        let (x, y) = buf.split_at_mut(half);
+        for (part, out) in [(a, x), (b, y)] {
+            let q = part.len() / 2;
+            network_sort(&mut part[..q]);
+            network_sort(&mut part[q..]);
+            merge_halves(part, out);
+        }
+    }
+    merge_halves(buf, v);
+}
+
+/// Sorts input made of exactly two distinct values by counting them.
+/// Returns false, with `v` untouched, for anything else.
+#[inline(always)]
+fn two_values<T: RadixKey>(v: &mut [T]) -> bool {
+    let a = v[0];
+    let Some(&b) = v.iter().find(|&&x| x != a) else { return true };
+    let (mut ca, mut cb) = (0usize, 0usize);
+    for &x in v.iter() {
+        ca += (x == a) as usize;
+        cb += (x == b) as usize;
+    }
+    if ca + cb != v.len() {
+        return false;
+    }
+    let (lo, hi, c) = if a < b { (a, b, ca) } else { (b, a, cb) };
+    v[..c].fill(lo);
+    v[c..].fill(hi);
+    true
+}
+
+dispatch!(fn mid_sort = mid_sort_impl [T: RadixKey] [T] (v: &mut [T]) -> ());
+
+// 33..=MID_MAX keys.
+#[inline(always)]
+fn mid_sort_impl<T: RadixKey>(v: &mut [T]) {
+    if sorted_by_runs(v) {
+        return;
+    }
+    let n = v.len();
+    let s = n / 8;
+    let sample = [v[0], v[s], v[2 * s], v[3 * s], v[4 * s], v[5 * s], v[6 * s], v[7 * s]];
+    let mut repeats = 0;
+    let mut others = 0;
+    for i in 1..8 {
+        repeats += sample[..i].contains(&sample[i]) as usize;
+        others += (sample[i] != sample[0]) as usize;
+    }
+    if repeats >= 6 && others > 0 && two_values(v) {
+        return;
+    }
+    if n > 64 && repeats >= 2 && count_values(v) {
+        return;
+    }
+    network_merge(v);
+}
+
 dispatch!(fn prelude = prelude_impl [T: RadixKey] [T] (v: &mut [T]) -> Plan);
 
 #[inline(always)]
@@ -175,11 +367,26 @@ fn prelude_impl<T: RadixKey>(v: &mut [T]) -> Plan {
     if prefix == n || (n > SMALL_RADIX_MAX && nearly_sorted(v, prefix)) {
         return Plan::Done;
     }
+    if T::BYTES > 1 && n >= 512 && n <= SMALL_RADIX_MAX {
+        let s = n / 8;
+        let (a, mut b, mut two) = (v[0], v[0], true);
+        for i in 1..8 {
+            let x = v[i * s];
+            if x != a {
+                two &= b == a || x == b;
+                b = x;
+            }
+        }
+        if two && b != a && two_values(v) {
+            return Plan::Done;
+        }
+    }
     if T::BYTES > 1 && n >= 512 && n <= u32::MAX as usize && few_values_sort(v) {
         return Plan::Done;
     }
     if T::BYTES > 1 && n > MERGE_MAX && n <= SMALL_RADIX_MAX && piled_up(v) {
-        return Plan::Std;
+        piled_sort(v);
+        return Plan::Done;
     }
     if T::BYTES > 1 && n >= 4096 && n <= u32::MAX as usize {
         // A sample suggests a narrow range: count right away and check the
@@ -557,6 +764,130 @@ fn piled_up<T: RadixKey>(v: &[T]) -> bool {
         seen[(d >> 6) as usize] |= 1 << (d & 63);
     }
     seen.iter().map(|w| w.count_ones()).sum::<u32>() <= 10
+}
+
+dispatch!(fn piled_sort = piled_sort_impl [T: RadixKey] [T] (v: &mut [T]) -> ());
+
+// Mid-sized input with duplicates, clusters or skew.
+#[inline(always)]
+fn piled_sort_impl<T: RadixKey>(v: &mut [T]) {
+    let n = v.len();
+    let stride = n / 32;
+    let mut sample = [v[0]; 32];
+    for (i, s) in sample.iter_mut().enumerate() {
+        *s = v[i * stride];
+    }
+    network_sort(&mut sample);
+    let distinct = 1 + sample.windows(2).filter(|w| w[0] != w[1]).count();
+    let buckets = if n >= 512 { 256 } else { 128 };
+    if distinct == 2 && two_values(v) {
+        return;
+    }
+    if distinct <= 10 && count_values(v) {
+        return;
+    }
+    // Buckets over the sampled range; keys outside it join the end buckets,
+    // which keeps the digit monotonic without a min / max pass.
+    let (lo, hi) = (sample[0].key(), sample[31].key());
+    let shift = (64 - (hi - lo).leading_zeros() as usize).saturating_sub(clog2(buckets));
+    let ranged = move |k: u64| ((k.clamp(lo, hi) - lo) >> shift) as usize & 255;
+    if !scatter_once(v, ranged) && !scatter_once(v, |k| log_digit(k, 1)) {
+        v.sort_unstable();
+    }
+}
+
+/// Sorts input with at most 12 distinct values, one vectorisable pass per
+/// value: each pass counts the current value and finds the next one up.
+/// Returns false, with `v` untouched, if there are more.
+#[inline(always)]
+fn count_values<T: RadixKey>(v: &mut [T]) -> bool {
+    let mut vals = [0u64; 12];
+    let mut counts = [0usize; 12];
+    let mut cur = v.iter().fold(u64::MAX, |m, x| m.min(x.key()));
+    let mut len = 0;
+    let mut seen = 0;
+    while seen < v.len() {
+        if len == vals.len() {
+            return false;
+        }
+        let (mut c, mut next) = (0usize, u64::MAX);
+        for x in v.iter() {
+            let k = x.key();
+            c += (k == cur) as usize;
+            next = next.min(if k > cur { k } else { u64::MAX });
+        }
+        vals[len] = cur;
+        counts[len] = c;
+        len += 1;
+        seen += c;
+        cur = next;
+    }
+    let mut at = 0;
+    for (&k, &c) in vals[..len].iter().zip(&counts) {
+        v[at..at + c].fill(T::from_key(k));
+        at += c;
+    }
+    true
+}
+
+/// One scatter of `v` by a monotonic digit below 256, then each bucket is
+/// sorted on its own. Returns false, with `v` untouched, if one bucket would
+/// hold more than a third of the keys.
+#[inline(always)]
+fn scatter_once<T: RadixKey>(v: &mut [T], digit: impl Fn(u64) -> usize) -> bool {
+    let n = v.len();
+    let mut ends = [0u16; 256];
+    for x in v.iter() {
+        // SAFETY: both digit functions return less than 256.
+        unsafe { *ends.get_unchecked_mut(digit(x.key())) += 1 };
+    }
+    let (mut sum, mut biggest) = (0u16, 0u16);
+    for c in ends.iter_mut() {
+        let t = *c;
+        biggest = biggest.max(t);
+        *c = sum;
+        sum += t;
+    }
+    if biggest as usize * 3 > n {
+        return false;
+    }
+    let mut raw = [std::mem::MaybeUninit::<T>::uninit(); SMALL_RADIX_MAX];
+    for &x in v.iter() {
+        // SAFETY: prefix sums keep every offset below n <= SMALL_RADIX_MAX.
+        unsafe {
+            let p = ends.get_unchecked_mut(digit(x.key()));
+            raw.get_unchecked_mut(*p as usize).write(x);
+            *p += 1;
+        }
+    }
+    // SAFETY: the scatter wrote every one of the first n slots.
+    v.copy_from_slice(unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const T, n) });
+    let mut lo = 0usize;
+    for &end in ends.iter() {
+        let hi = end as usize;
+        match hi - lo {
+            0 | 1 => {}
+            2..=SMALL => {
+                let b = &mut v[lo..hi];
+                if !b.windows(2).all(|w| w[0] <= w[1]) {
+                    network_sort(b);
+                }
+            }
+            33..=MID_MAX => mid_sort_impl(&mut v[lo..hi]),
+            k if k <= 2 * MID_MAX => {
+                // Often two clusters that shared a bucket.
+                let b = &mut v[lo..hi];
+                mid_sort_impl(&mut b[..k / 2]);
+                mid_sort_impl(&mut b[k / 2..]);
+                let mut buf = [b[0]; 2 * MID_MAX];
+                buf[..k].copy_from_slice(b);
+                merge_halves(&buf[..k], b);
+            }
+            _ => v[lo..hi].sort_unstable(),
+        }
+        lo = hi;
+    }
+    true
 }
 
 /// Most distinct values handled by `few_values_sort`.
@@ -1924,6 +2255,34 @@ mod tests {
             for mb in [2, 5] {
                 let d = |k| log_digit(k, mb);
                 assert!(d(k - 1) <= d(k) && d(k) <= d(k | (k - 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn small_and_piled() {
+        let mut r = rng(77);
+        for n in (2..=130usize).chain([200, 511, 512, 1000, 3072]) {
+            for round in 0..400 {
+                let mut v: Vec<i64> = match round % 6 {
+                    0 => (0..n).map(|_| r() as i64).collect(),
+                    1 => (0..n).map(|_| (r() % 2) as i64 * i64::MAX).collect(),
+                    2 => (0..n).map(|_| ((r() % 14) << 55) as i64).collect(),
+                    3 => (0..n).map(|_| (r() >> (r() % 64)) as i64).collect(),
+                    4 => (0..n).map(|_| (((r() % 16) << 58) + r() % 1000) as i64).collect(),
+                    _ => {
+                        let mut v: Vec<i64> = (0..n).map(|_| (r() % 50) as i64).collect();
+                        let p = r() as usize % n;
+                        v[..p].sort();
+                        v[p..].sort();
+                        v[p..].reverse();
+                        v
+                    }
+                };
+                let mut e = v.clone();
+                e.sort();
+                sort(&mut v);
+                assert_eq!(v, e, "n={n} round={round}");
             }
         }
     }
