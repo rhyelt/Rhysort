@@ -5,7 +5,7 @@
 #[inline(always)]
 fn cx<T: RadixKey, const N: usize>(a: &mut [T; N], i: usize, j: usize) {
     let (x, y) = (a[i], a[j]);
-    let swap = x.key() > y.key();
+    let swap = x > y;
     a[i] = if swap { y } else { x };
     a[j] = if swap { x } else { y };
 }

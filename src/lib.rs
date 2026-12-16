@@ -327,6 +327,9 @@ fn mid_sort_impl<T: RadixKey>(v: &mut [T]) {
     if sorted_by_runs(v) {
         return;
     }
+    if T::BYTES > 1 && (dense_sort(v) || (v.len() >= 44 && bucket_sort(v))) {
+        return;
+    }
     let n = v.len();
     let s = n / 8;
     let sample = [v[0], v[s], v[2 * s], v[3 * s], v[4 * s], v[5 * s], v[6 * s], v[7 * s]];
@@ -339,13 +342,92 @@ fn mid_sort_impl<T: RadixKey>(v: &mut [T]) {
     if repeats >= 6 && others > 0 && two_values(v) {
         return;
     }
-    if T::BYTES > 1 && dense_sort(v) {
-        return;
-    }
     if n > 64 && repeats >= 2 && count_values(v) {
         return;
     }
     network_merge(v);
+}
+
+/// Sorts 33..=MID_MAX spread-out keys by dropping each into a bucket by value
+/// and finishing with one insertion pass, which needs about one comparison
+/// per key. Returns false, with `v` untouched, if the keys pile into few
+/// buckets (duplicates, clusters, skew).
+#[inline(always)]
+fn bucket_sort<T: RadixKey>(v: &mut [T]) -> bool {
+    let n = v.len();
+    let m = if n <= 64 { 128 } else { 256 };
+    // The bucket range comes from eight keys, widened a little. Keys outside
+    // it join the end buckets, so no full min / max pass is needed.
+    let s = n / 8;
+    let (mut min, mut max) = (v[0], v[0]);
+    for i in 1..8 {
+        let x = v[i * s];
+        if x < min {
+            min = x;
+        } else if x > max {
+            max = x;
+        }
+    }
+    let (min, max) = (min.key(), max.key());
+    let pad = (max - min) / 3;
+    let (lo, hi) = (min.saturating_sub(pad), max.saturating_add(pad));
+    let shift = (64 - (hi - lo).leading_zeros() as usize).saturating_sub(8);
+    let scale = (m << 16) / (((hi - lo) >> shift) as usize + 1);
+    let mut digit = [0u8; MID_MAX];
+    let mut ends = [0u8; 256];
+    // Pairs of keys sharing a bucket: the work left for the insertion pass.
+    let mut shared = 0usize;
+    macro_rules! count {
+        ($range:expr) => {
+            for (x, slot) in v[$range].iter().zip(digit[$range].iter_mut()) {
+                let d = ((((x.key().clamp(lo, hi) - lo) >> shift) as usize * scale) >> 16) & (m - 1);
+                *slot = d as u8;
+                // SAFETY: d is masked below m <= 256.
+                let c = unsafe { ends.get_unchecked_mut(d) };
+                shared += *c as usize;
+                *c += 1;
+            }
+        };
+    }
+    count!(..32);
+    if shared > 30 {
+        return false; // clearly uneven: give up before reading the rest
+    }
+    count!(32..n);
+    if shared > 2 * n {
+        return false;
+    }
+    let mut sum = 0u8;
+    for c in ends[..m].iter_mut() {
+        let t = *c;
+        *c = sum;
+        sum = sum.wrapping_add(t);
+    }
+    let mut raw = [std::mem::MaybeUninit::<T>::uninit(); MID_MAX];
+    for (&x, &d) in v.iter().zip(digit.iter()) {
+        // SAFETY: d < 256, and prefix sums keep every offset below n.
+        unsafe {
+            let p = ends.get_unchecked_mut(d as usize);
+            raw.get_unchecked_mut(*p as usize).write(x);
+            *p += 1;
+        }
+    }
+    // SAFETY: the scatter wrote every one of the first n slots.
+    let buf = unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const T, n) };
+    v[0] = buf[0];
+    for i in 1..n {
+        let x = buf[i];
+        let mut j = i;
+        // SAFETY: 0 < j <= i < n == v.len() wherever v is indexed.
+        unsafe {
+            while j > 0 && *v.get_unchecked(j - 1) > x {
+                *v.get_unchecked_mut(j) = *v.get_unchecked(j - 1);
+                j -= 1;
+            }
+            *v.get_unchecked_mut(j) = x;
+        }
+    }
+    true
 }
 
 /// Sorts up to MID_MAX keys that all lie within 256 of each other by counting
@@ -364,22 +446,26 @@ fn dense_sort<T: RadixKey>(v: &mut [T]) -> bool {
     if max - min >= 256 {
         return false;
     }
-    for x in v.iter() {
-        let k = x.key();
-        min = min.min(k);
-        max = max.max(k);
-    }
-    if max - min >= 256 {
-        return false;
-    }
+    // Count into a window of 256 values centred on the sample: one pass, and
+    // nothing has been changed if a key turns out to lie outside it.
+    // Clamped so that the window cannot wrap around past u64::MAX.
+    let base = min.saturating_sub((255 - (max - min)) / 2).min(u64::MAX - 255);
     let mut cnt = [0u8; 256];
+    let (mut first, mut last) = (255usize, 0usize);
     for x in v.iter() {
-        cnt[(x.key() - min) as u8 as usize] += 1;
+        let d = x.key().wrapping_sub(base);
+        if d >= 256 {
+            return false;
+        }
+        let d = d as usize;
+        cnt[d] += 1;
+        first = first.min(d);
+        last = last.max(d);
     }
     let mut at = 0;
-    for (d, &c) in cnt[..=(max - min) as usize].iter().enumerate() {
+    for (d, &c) in cnt.iter().enumerate().take(last + 1).skip(first) {
         if c != 0 {
-            v[at..at + c as usize].fill(T::from_key(min + d as u64));
+            v[at..at + c as usize].fill(T::from_key(base + d as u64));
             at += c as usize;
         }
     }
@@ -980,14 +1066,6 @@ fn few_values_impl<T: RadixKey>(v: &mut [T]) -> bool {
         for h in 0..256 {
             if !used[h] {
                 table[h] = *vals.iter().find(|&&k| slot(k, mul) != h).unwrap_or(&vals[0]);
-            }
-        }
-        if len == 1 {
-            let only = slot(vals[0], mul);
-            for h in 0..256 {
-                if h != only {
-                    table[h] = !vals[0];
-                }
             }
         }
         break;
@@ -2341,6 +2419,37 @@ mod tests {
                     assert_eq!(v, e, "n={n} range={range} base={base}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn one_outlier_among_equal_keys() {
+        // An unsampled key equal to the bitwise NOT of the repeated one was once dropped.
+        for n in [200usize, 512, 1048, 3000, 5000, 70_000] {
+            for base in [0u64, 7, u64::MAX] {
+                for pos in [1, n / 3 + 1, n - 1] {
+                    for odd in [!base, base ^ 1, base.wrapping_add(12345)] {
+                        let mut v = vec![base; n];
+                        v[pos] = odd;
+                        let mut e = v.clone();
+                        e.sort_unstable();
+                        sort(&mut v);
+                        assert!(v == e, "n={n} base={base} pos={pos} odd={odd}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mid_keys_at_both_ends_of_the_range() {
+        for n in 33..=128usize {
+            let mut v: Vec<u64> = (0..n).map(|i| u64::MAX - (i * 5 % 8) as u64).collect();
+            v[n / 2 + 1] = 0;
+            let mut e = v.clone();
+            e.sort_unstable();
+            sort(&mut v);
+            assert_eq!(v, e, "n={n}");
         }
     }
 
