@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rhysort"
+description = "Fast radix sort for integers, written in Rust"
+requires-python = ">=3.11"
+dynamic = ["version"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]

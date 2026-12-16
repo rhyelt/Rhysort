@@ -1,0 +1,13 @@
+[package]
+name = "rhysort-c"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "rhysort"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+rhysort = { path = "../.." }
+
+[workspace]

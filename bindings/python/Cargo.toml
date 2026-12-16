@@ -1,0 +1,15 @@
+[package]
+name = "rhysort-python"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "rhysort"
+crate-type = ["cdylib"]
+doc = false
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py311"] }
+rhysort_core = { package = "rhysort", path = "../.." }
+
+[workspace]
