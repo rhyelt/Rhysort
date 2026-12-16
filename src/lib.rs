@@ -339,10 +339,51 @@ fn mid_sort_impl<T: RadixKey>(v: &mut [T]) {
     if repeats >= 6 && others > 0 && two_values(v) {
         return;
     }
+    if T::BYTES > 1 && dense_sort(v) {
+        return;
+    }
     if n > 64 && repeats >= 2 && count_values(v) {
         return;
     }
     network_merge(v);
+}
+
+/// Sorts up to MID_MAX keys that all lie within 256 of each other by counting
+/// them: no comparisons between keys and one write per key. Returns false,
+/// with `v` untouched, for wider input.
+#[inline(always)]
+fn dense_sort<T: RadixKey>(v: &mut [T]) -> bool {
+    let n = v.len();
+    // Eight keys first, so that ordinary wide input pays almost nothing.
+    let (mut min, mut max) = (u64::MAX, 0u64);
+    for i in 0..8 {
+        let k = v[i * (n / 8)].key();
+        min = min.min(k);
+        max = max.max(k);
+    }
+    if max - min >= 256 {
+        return false;
+    }
+    for x in v.iter() {
+        let k = x.key();
+        min = min.min(k);
+        max = max.max(k);
+    }
+    if max - min >= 256 {
+        return false;
+    }
+    let mut cnt = [0u8; 256];
+    for x in v.iter() {
+        cnt[(x.key() - min) as u8 as usize] += 1;
+    }
+    let mut at = 0;
+    for (d, &c) in cnt[..=(max - min) as usize].iter().enumerate() {
+        if c != 0 {
+            v[at..at + c as usize].fill(T::from_key(min + d as u64));
+            at += c as usize;
+        }
+    }
+    true
 }
 
 dispatch!(fn prelude = prelude_impl [T: RadixKey] [T] (v: &mut [T]) -> Plan);
@@ -2283,6 +2324,22 @@ mod tests {
                 e.sort();
                 sort(&mut v);
                 assert_eq!(v, e, "n={n} round={round}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_mid_inputs() {
+        let mut r = rng(5150);
+        for n in 33..=128usize {
+            for range in [3u64, 50, 255, 256, 257, 400] {
+                for base in [i64::MIN, -100, 0, i64::MAX - 400] {
+                    let mut v: Vec<i64> = (0..n).map(|_| base + (r() % range) as i64).collect();
+                    let mut e = v.clone();
+                    e.sort();
+                    sort(&mut v);
+                    assert_eq!(v, e, "n={n} range={range} base={base}");
+                }
             }
         }
     }
