@@ -1,0 +1,1699 @@
+//! Rhysort: radix sort for primitive integers.
+//!
+//! Comparison sorts cannot beat O(n log n). Integer keys can, so Rhysort
+//! sorts by key bytes instead of comparing. Passes where every key shares
+//! the same byte are skipped.
+
+/// Integer types Rhysort can sort. `key` maps a value to an unsigned key
+/// whose natural order equals the value's order.
+/// Sealed: the unsafe code relies on the implementors being primitive
+/// integers of at most 8 bytes with a pure `key`.
+pub trait RadixKey: Copy + private::Sealed {
+    const BYTES: usize;
+    fn key(self) -> u64;
+}
+
+mod private {
+    pub trait Sealed {
+        const SIGNED: bool;
+        /// The unsigned integer of the same size.
+        type Bits: super::RadixKey;
+        /// Inverse of `RadixKey::key`.
+        fn from_key(k: u64) -> Self;
+    }
+}
+
+macro_rules! unsigned {
+    ($($t:ty),*) => {$(
+        impl private::Sealed for $t {
+            const SIGNED: bool = false;
+            type Bits = $t;
+            #[inline(always)]
+            fn from_key(k: u64) -> Self { k as $t }
+        }
+        impl RadixKey for $t {
+            const BYTES: usize = std::mem::size_of::<$t>();
+            #[inline(always)]
+            fn key(self) -> u64 { self as u64 }
+        }
+    )*};
+}
+macro_rules! signed {
+    ($($t:ty => $u:ty),*) => {$(
+        impl private::Sealed for $t {
+            const SIGNED: bool = true;
+            type Bits = $u;
+            #[inline(always)]
+            fn from_key(k: u64) -> Self { ((k as $u) ^ (1 << (<$u>::BITS - 1))) as $t }
+        }
+        impl RadixKey for $t {
+            const BYTES: usize = std::mem::size_of::<$t>();
+            #[inline(always)]
+            fn key(self) -> u64 { ((self as $u) ^ (1 << (<$u>::BITS - 1))) as u64 }
+        }
+    )*};
+}
+unsigned!(u8, u16, u32, u64, usize);
+signed!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, isize => usize);
+
+const SMALL: usize = 32;
+
+/// Defines `$name`, which runs `$imp` (an `#[inline(always)]` function)
+/// compiled for AVX2 + BMI2 when the CPU has them, else compiled baseline.
+macro_rules! dispatch {
+    (fn $name:ident = $imp:ident [$($gen:tt)*] [$($inst:tt)*] ($($a:ident: $ty:ty),*) -> $ret:ty) => {
+        fn $name<$($gen)*>($($a: $ty),*) -> $ret {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+                fn fast_cpu<$($gen)*>($($a: $ty),*) -> $ret {
+                    $imp::<$($inst)*>($($a),*)
+                }
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("bmi1")
+                    && std::arch::is_x86_feature_detected!("bmi2")
+                    && std::arch::is_x86_feature_detected!("lzcnt")
+                    && std::arch::is_x86_feature_detected!("popcnt")
+                {
+                    // SAFETY: every enabled feature was just detected.
+                    return unsafe { fast_cpu::<$($inst)*>($($a),*) };
+                }
+            }
+            $imp::<$($inst)*>($($a),*)
+        }
+    };
+}
+
+include!("networks.rs");
+/// Keys wider than 32 bits: below this length the std unstable sort wins.
+const WIDE_MIN: usize = 512;
+/// Slices up to this length are finished in cache by `hot`.
+const HOT: usize = 262_144;
+/// Widest LSD digit in `hot`; histograms hold 1 << 10 entries.
+const LSD_BITS: usize = 10;
+/// Scratch buffers up to this many bytes stay cached per thread.
+const KEEP_BYTES: usize = 64 << 20;
+
+/// Sorts `v` in ascending order.
+pub fn sort<T: RadixKey>(v: &mut [T]) {
+    match prelude(v) {
+        Plan::Done => {}
+        Plan::Count(bits) => {
+            counting_sort(v, bits);
+        }
+        Plan::Std => v.sort_unstable_by_key(|x| x.key()),
+        Plan::Merge => block_merge_sort(v),
+        Plan::Small(bits) => small_radix(v, bits),
+        Plan::Narrow(bits) => match bits {
+            0..=8 => {
+                lsd::<T, 1, 256>(v, bits);
+            }
+            9..=16 => {
+                lsd::<T, 2, 256>(v, bits);
+            }
+            17..=20 if v.len() >= 32_768 => {
+                lsd::<T, 2, 1024>(v, bits);
+            }
+            _ => {
+                lsd::<T, 3, 256>(v, bits);
+            }
+        },
+        Plan::Wide(bits) => wide_sort(v, bits),
+    }
+}
+
+enum Plan {
+    /// Already sorted (or made sorted by the pre-scan).
+    Done,
+    /// Small or many equal keys: the std unstable sort is best.
+    Std,
+    /// 48..=64 keys: network blocks and branch-free merges.
+    Merge,
+    /// 65..=SMALL_RADIX_MAX keys: one stack-only radix engine.
+    Small(usize),
+    /// So few differing bits that the keys can be counted and written back.
+    Count(usize),
+    /// At most 24 differing bits: plain LSD radix.
+    Narrow(usize),
+    /// Wider keys: MSD scatter plus cache-sized finishing.
+    Wide(usize),
+}
+
+dispatch!(fn prelude = prelude_impl [T: RadixKey] [T] (v: &mut [T]) -> Plan);
+
+#[inline(always)]
+fn prelude_impl<T: RadixKey>(v: &mut [T]) -> Plan {
+    let n = v.len();
+    if n <= SMALL {
+        network_sort(v);
+        return Plan::Done;
+    }
+    let prefix = sorted_prefix(v);
+    if T::BYTES == 1 && prefix < n && n >= 128 && n <= u32::MAX as usize {
+        counting_sort(v, 8);
+        return Plan::Done;
+    }
+    if prefix == n || (n > SMALL_RADIX_MAX && nearly_sorted(v, prefix)) {
+        return Plan::Done;
+    }
+    if T::BYTES > 1 && n >= 4096 && n <= u32::MAX as usize {
+        // A sample suggests a narrow range: count right away and check the
+        // range in the same pass, instead of reading everything twice.
+        let k0 = v[0].key();
+        let stride = n / 256;
+        let seen = (0..256).fold(0u64, |d, i| d | (v[i * stride].key() ^ k0));
+        let bits = 64 - seen.leading_zeros() as usize;
+        if bits > 0 && bits <= COUNT_BITS && n >= (1 << bits) / 4 && counting_sort(v, bits) {
+            return Plan::Done;
+        }
+        if n >= 32_768 && bits > COUNT_BITS && bits <= 20 && lsd::<T, 2, 1024>(v, bits) {
+            return Plan::Done;
+        }
+    }
+    // Bits above the highest differing bit are identical: skip them.
+    let k0 = v[0].key();
+    // If a few keys already differ in the type's top bit, no full pass is needed.
+    let mut diff = v[..SMALL].iter().fold(0u64, |d, &x| d | (x.key() ^ k0));
+    if diff >> (T::BYTES * 8 - 1) == 0 {
+        diff = v.iter().fold(diff, |d, &x| d | (x.key() ^ k0));
+    }
+    if diff == 0 {
+        return Plan::Done;
+    }
+    let bits = 64 - diff.leading_zeros() as usize;
+    if bits <= COUNT_BITS && n >= 128 && n >= (1 << bits) / 4 && n <= u32::MAX as usize {
+        return Plan::Count(bits);
+    }
+    if n > SMALL_RADIX_MAX && bits <= 24 {
+        return Plan::Narrow(bits);
+    }
+    if n <= MERGE_MAX {
+        return if n >= MERGE_MIN { Plan::Merge } else { Plan::Std };
+    }
+    if n <= SMALL_RADIX_MAX {
+        return Plan::Small(bits);
+    }
+    if n < WIDE_MIN || (n >= 4096 && few_distinct(v)) {
+        return Plan::Std;
+    }
+    Plan::Wide(bits)
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with a scratch slice of `n` keys. The buffer is cached per
+/// thread (up to KEEP_BYTES) so repeated sorts skip the page faults.
+#[inline(always)]
+fn with_scratch_inline<T: RadixKey, R>(n: usize, f: impl FnOnce(&mut [T]) -> R) -> R {
+    const { assert!(std::mem::size_of::<T>() <= 8 && std::mem::align_of::<T>() <= 8) };
+    let words = (n * std::mem::size_of::<T>()).div_ceil(8);
+    let mut v = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if v.len() < words {
+        v = vec![0u64; words];
+    }
+    // SAFETY: v holds >= n * size_of::<T>() initialised bytes, 8-aligned,
+    // and T is a primitive integer, so any bit pattern is valid.
+    let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut T, n) };
+    let r = f(buf);
+    if v.len() * 8 <= KEEP_BYTES {
+        SCRATCH.with(|c| *c.borrow_mut() = v);
+    }
+    r
+}
+
+fn with_scratch<T: RadixKey, R>(n: usize, f: impl FnOnce(&mut [T]) -> R) -> R {
+    with_scratch_inline(n, f)
+}
+
+/// Smallest slice that `par_sort` splits across threads.
+const PAR_MIN: usize = 90_000;
+/// Minimum keys per thread in `par_sort`.
+const PAR_CHUNK: usize = 16_384;
+
+#[derive(Clone, Copy)]
+struct Raw<T>(*mut T);
+// SAFETY: threads only touch disjoint ranges through these pointers.
+unsafe impl<T> Send for Raw<T> {}
+unsafe impl<T> Sync for Raw<T> {}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// How long idle workers and a waiting caller spin before parking.
+const SPIN: std::time::Duration = std::time::Duration::from_micros(200);
+
+struct Pool {
+    tx: std::sync::Mutex<std::sync::mpsc::Sender<Job>>,
+    cpus: usize,
+}
+
+/// Persistent workers: spawning threads per call costs more than the work
+/// saved on mid-sized inputs.
+fn pool() -> &'static Pool {
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |p| p.get()).min(16);
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 1..cpus {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                // Spin briefly: back-to-back phases arrive within microseconds
+                // and a parked thread takes tens of microseconds to wake.
+                let t0 = std::time::Instant::now();
+                let mut job = None;
+                while t0.elapsed() < SPIN {
+                    if let Ok(g) = rx.try_lock() {
+                        if let Ok(j) = g.try_recv() {
+                            job = Some(j);
+                            break;
+                        }
+                    }
+                    std::hint::spin_loop();
+                }
+                let job = match job {
+                    Some(j) => j,
+                    None => match rx.lock().unwrap().recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    },
+                };
+                job();
+            });
+        }
+        Pool { tx: std::sync::Mutex::new(tx), cpus }
+    })
+}
+
+/// Runs `f(0..threads)`: index 0 on the calling thread, the rest on pool
+/// workers. Returns once every call has finished.
+fn run_parallel(threads: usize, f: &(dyn Fn(usize) + Sync)) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+    struct Latch {
+        left: AtomicUsize,
+        panicked: AtomicBool,
+        m: std::sync::Mutex<()>,
+        cv: std::sync::Condvar,
+    }
+    let latch = std::sync::Arc::new(Latch {
+        left: AtomicUsize::new(threads - 1),
+        panicked: AtomicBool::new(false),
+        m: std::sync::Mutex::new(()),
+        cv: std::sync::Condvar::new(),
+    });
+    // SAFETY: this function does not return until every job has finished
+    // (the latch below), so the borrow of `f` outlives all uses.
+    let f_static: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(f) };
+    {
+        let tx = pool().tx.lock().unwrap();
+        for i in 1..threads {
+            let latch = latch.clone();
+            tx.send(Box::new(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f_static(i))).is_err() {
+                    latch.panicked.store(true, Relaxed);
+                }
+                latch.left.fetch_sub(1, AcqRel);
+                drop(latch.m.lock().unwrap());
+                latch.cv.notify_all();
+            }))
+            .unwrap();
+        }
+    }
+    let mine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0)));
+    let t0 = std::time::Instant::now();
+    while latch.left.load(Acquire) > 0 && t0.elapsed() < SPIN {
+        std::hint::spin_loop();
+    }
+    let mut g = latch.m.lock().unwrap();
+    while latch.left.load(Acquire) > 0 {
+        g = latch.cv.wait(g).unwrap();
+    }
+    drop(g);
+    if latch.panicked.load(Relaxed) || mine.is_err() {
+        panic!("par_sort worker panicked");
+    }
+}
+
+dispatch!(fn count_digits = count_digits_impl [T: RadixKey] [T] (src: &[T], h: &mut [u32], shift: usize, mask: u64) -> ());
+
+#[inline(always)]
+fn count_digits_impl<T: RadixKey>(src: &[T], h: &mut [u32], shift: usize, mask: u64) {
+    assert!(h.len() as u64 > mask);
+    for &x in src {
+        // SAFETY: digit <= mask < h.len().
+        unsafe { *h.get_unchecked_mut(((x.key() >> shift) & mask) as usize) += 1 };
+    }
+}
+
+/// # Safety
+/// `h` must hold, for every digit of `src`, a write offset into `dst` with
+/// room for all of that digit's keys.
+unsafe fn scatter_digits<T: RadixKey>(src: &[T], dst: *mut T, h: &mut [u32], shift: usize, mask: u64) {
+    dispatch!(fn run = scatter_digits_impl [T: RadixKey] [T] (src: &[T], dst: Raw<T>, h: &mut [u32], shift: usize, mask: u64) -> ());
+    run(src, Raw(dst), h, shift, mask);
+}
+
+#[inline(always)]
+fn scatter_digits_impl<T: RadixKey>(src: &[T], dst: Raw<T>, h: &mut [u32], shift: usize, mask: u64) {
+    assert!(h.len() as u64 > mask);
+    for &x in src {
+        let d = ((x.key() >> shift) & mask) as usize;
+        // SAFETY: guaranteed by the caller of `scatter_digits`.
+        unsafe {
+            let p = h.get_unchecked_mut(d);
+            *dst.0.add(*p as usize) = x;
+            *p += 1;
+        }
+    }
+}
+
+/// Sorts `v` in ascending order using several threads for large inputs.
+///
+/// Same result as [`sort`]. Small inputs, skewed inputs and single-core
+/// machines fall back to the sequential sort.
+pub fn par_sort<T: RadixKey + Send + Sync>(v: &mut [T]) {
+    let n = v.len();
+    if n < PAR_MIN {
+        return sort(v);
+    }
+    let threads = pool().cpus.min(n / PAR_CHUNK);
+    if threads < 2 {
+        return sort(v);
+    }
+    if presorted(v) {
+        return;
+    }
+    // More chunks than threads, handed out on demand, so a thread that is
+    // descheduled or shares a core does not hold up the phase.
+    let chunks = threads * 4;
+    let chunk = n.div_ceil(chunks);
+    let part = |c: usize| (c * chunk).min(n)..((c + 1) * chunk).min(n);
+    let each_chunk = |f: &(dyn Fn(usize) + Sync)| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        run_parallel(threads, &|_| loop {
+            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if c >= chunks {
+                break;
+            }
+            f(c);
+        });
+    };
+    // OR of key differences: the highest set bit bounds the digits. If the
+    // first keys already differ in the type's top bit, no full pass is needed.
+    let k0 = v[0].key();
+    let or_of = |keys: &[T]| keys.iter().fold(0u64, |d, &x| d | (x.key() ^ k0));
+    let mut diff = or_of(&v[..SMALL]);
+    if diff >> (T::BYTES * 8 - 1) == 0 {
+        if n < 500_000 {
+            // Cheaper than waking the workers for one extra phase.
+            diff = or_of(v);
+        } else {
+            let all = std::sync::atomic::AtomicU64::new(diff);
+            let vs: &[T] = v;
+            each_chunk(&|c| {
+                all.fetch_or(or_of(&vs[part(c)]), std::sync::atomic::Ordering::Relaxed);
+            });
+            diff = all.into_inner();
+        }
+    }
+    if diff == 0 {
+        return;
+    }
+    let bits = 64 - diff.leading_zeros() as usize;
+    if few_distinct(v) {
+        return v.sort_unstable_by_key(|x| x.key());
+    }
+    let w = clog2(n / 4096).clamp(1, 8).min(bits);
+    let m = 1usize << w;
+    let shift = bits - w;
+    let mask = (m - 1) as u64;
+
+    // Per-chunk histograms of the top digit (flat: chunk c owns c*m..).
+    let mut hists = vec![0u32; chunks * m];
+    {
+        let vs: &[T] = v;
+        let hp = Raw(hists.as_mut_ptr());
+        each_chunk(&|c| {
+            let hp = hp;
+            // SAFETY: each chunk is handed out once and owns its m counters.
+            let h = unsafe { std::slice::from_raw_parts_mut(hp.0.add(c * m), m) };
+            count_digits(&vs[part(c)], h, shift, mask);
+        });
+    }
+    let mut start = vec![0usize; m + 1];
+    for d in 0..m {
+        start[d + 1] = start[d] + (0..chunks).map(|c| hists[c * m + d] as usize).sum::<usize>();
+    }
+    let biggest = (0..m).map(|d| start[d + 1] - start[d]).max().unwrap_or(0);
+    if biggest * 2 > n {
+        return sort(v); // skewed: the sequential path has the fallbacks
+    }
+    // Turn the histograms into per-chunk write offsets.
+    for d in 0..m {
+        let mut off = start[d] as u32;
+        for c in 0..chunks {
+            let k = hists[c * m + d];
+            hists[c * m + d] = off;
+            off += k;
+        }
+    }
+    with_scratch(n, |buf: &mut [T]| {
+        let bp = Raw(buf.as_mut_ptr());
+        {
+            let vs: &[T] = v;
+            let hp = Raw(hists.as_mut_ptr());
+            each_chunk(&|c| {
+                let (bp, hp) = (bp, hp);
+                // SAFETY: each chunk is handed out once and owns its offsets;
+                // the offsets of different chunks and buckets are disjoint.
+                unsafe {
+                    let h = std::slice::from_raw_parts_mut(hp.0.add(c * m), m);
+                    scatter_digits(&vs[part(c)], bp.0, h, shift, mask);
+                }
+            });
+        }
+        // Data is in `buf`, grouped by digit. Sort every bucket back into `v`.
+        let vp = Raw(v.as_mut_ptr());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let start = &start;
+        run_parallel(threads, &|_| {
+            let (bp, vp) = (bp, vp);
+            let mut arena: Vec<u32> = Vec::new();
+            loop {
+                let d = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if d >= m {
+                    break;
+                }
+                let (lo, hi) = (start[d], start[d + 1]);
+                let k = hi - lo;
+                // SAFETY: bucket ranges are disjoint, and each bucket is taken once.
+                let (src, dst) = unsafe {
+                    (std::slice::from_raw_parts_mut(bp.0.add(lo), k), std::slice::from_raw_parts_mut(vp.0.add(lo), k))
+                };
+                if shift == 0 {
+                    dst.copy_from_slice(src);
+                } else if k > SMALL {
+                    fast(src, dst, shift, false, &mut arena);
+                } else {
+                    leaf(src, dst, false);
+                }
+            }
+        });
+    });
+}
+
+/// Wide keys: one MSD scatter into cache-sized buckets, each finished by
+/// LSD passes plus insertion while hot in cache.
+fn wide_sort<T: RadixKey>(v: &mut [T], bits: usize) {
+    // Counters for the MSD levels; small inputs rarely need them (they fall
+    // back to a heap buffer if they do).
+    let mut arena = if v.len() > HOT { vec![0u32; 12 * 1024] } else { Vec::new() };
+    with_scratch(v.len(), |buf| fast(v, buf, bits, true, &mut arena));
+}
+
+/// Most differing bits handled by `counting_sort`.
+const COUNT_BITS: usize = 16;
+
+#[inline(always)]
+fn is_signed<T: RadixKey>() -> bool {
+    <T as private::Sealed>::SIGNED
+}
+
+dispatch!(fn counting_sort = counting_sort_impl [T: RadixKey] [T] (v: &mut [T], bits: usize) -> bool);
+
+// Keys carry no payload, so when few bits differ the sorted output can be
+// written straight from the counts: one read, one sequential write. Returns
+// false, with `v` untouched, if some key differs above the low `bits` bits.
+#[inline(always)]
+fn counting_sort_impl<T: RadixKey>(v: &mut [T], bits: usize) -> bool {
+    let m = 1usize << bits;
+    let mask = (m - 1) as u64;
+    let k0 = v[0].key();
+    let prefix = k0 & !mask;
+    let mut diff = 0u64;
+    let mut stack = [0u32; 4 * 1024];
+    let mut heap: Vec<u32>;
+    // Several tables for small ranges: repeated keys would otherwise wait on
+    // the previous increment of the same counter.
+    let ways = if bits <= 10 { 4 } else { 1 };
+    let narrow_counters = T::BYTES > 1 && bits > 12 && v.len() < 1 << 28;
+    if narrow_counters {
+        // 16-bit counters keep a 64K-entry table inside L2; the rare counter
+        // that wraps carries into a wide table.
+        let mut low = vec![0u16; m];
+        let mut high: Vec<u32> = Vec::new();
+        // A macro, not a closure: it must compile into the AVX2 copy of this loop.
+        macro_rules! bump {
+            ($d:expr) => {{
+                let d: usize = $d;
+                // SAFETY: every use passes d <= mask < m == low.len().
+                unsafe {
+                    let c = low.get_unchecked_mut(d);
+                    *c = c.wrapping_add(1);
+                    if *c == 0 {
+                        wrapped(&mut high, m, d);
+                    }
+                }
+            }};
+        }
+        let mut i = 0;
+        if T::BYTES == 2 && bits == 16 {
+            // Four keys per load; the whole type is the digit.
+            let flip = if is_signed::<T>() { 0x8000_8000_8000_8000u64 } else { 0 };
+            while i + 4 <= v.len() {
+                // SAFETY: T is two bytes and keys i..i + 4 are in bounds.
+                let word = unsafe { (v.as_ptr().add(i) as *const u64).read_unaligned() } ^ flip;
+                bump!(word as u16 as usize);
+                bump!((word >> 16) as u16 as usize);
+                bump!((word >> 32) as u16 as usize);
+                bump!((word >> 48) as usize);
+                i += 4;
+            }
+        }
+        for x in &v[i..] {
+            let k = x.key();
+            diff |= k ^ k0;
+            bump!((k & mask) as usize);
+        }
+        if diff & !mask != 0 {
+            return false;
+        }
+        if high.is_empty() {
+            write_counts(v, prefix, m, low.iter().map(|&c| c as u32));
+        } else {
+            write_counts(v, prefix, m, low.iter().zip(&high).map(|(&c, &h)| c as u32 + h));
+        }
+        return true;
+    }
+    let cnt: &mut [u32] = if m * ways <= stack.len() {
+        &mut stack[..m * ways]
+    } else {
+        heap = vec![0u32; m];
+        &mut heap
+    };
+    if T::BYTES == 1 {
+        // Eight keys per load; the digits come out of the register. Signed
+        // bytes get their sign bits flipped, which is what `key` does.
+        let flip = if is_signed::<T>() {
+            0x8080_8080_8080_8080u64
+        } else {
+            0
+        };
+        let mut tab = [[0u32; 256]; 4];
+        let mut i = 0;
+        macro_rules! count_word {
+            ($word:expr) => {{
+                let word: u64 = $word ^ flip;
+                // SAFETY: a byte indexes a 256-entry table.
+                unsafe {
+                    *tab[0].get_unchecked_mut(word as u8 as usize) += 1;
+                    *tab[1].get_unchecked_mut((word >> 8) as u8 as usize) += 1;
+                    *tab[2].get_unchecked_mut((word >> 16) as u8 as usize) += 1;
+                    *tab[3].get_unchecked_mut((word >> 24) as u8 as usize) += 1;
+                    *tab[0].get_unchecked_mut((word >> 32) as u8 as usize) += 1;
+                    *tab[1].get_unchecked_mut((word >> 40) as u8 as usize) += 1;
+                    *tab[2].get_unchecked_mut((word >> 48) as u8 as usize) += 1;
+                    *tab[3].get_unchecked_mut((word >> 56) as usize) += 1;
+                }
+            }};
+        }
+        while i + 32 <= v.len() {
+            // SAFETY: T is one byte and keys i..i + 32 are in bounds.
+            let w = unsafe { (v.as_ptr().add(i) as *const [u64; 4]).read_unaligned() };
+            count_word!(w[0]);
+            count_word!(w[1]);
+            count_word!(w[2]);
+            count_word!(w[3]);
+            i += 32;
+        }
+        while i + 8 <= v.len() {
+            // SAFETY: T is one byte and keys i..i + 8 are in bounds.
+            count_word!(unsafe { (v.as_ptr().add(i) as *const u64).read_unaligned() });
+            i += 8;
+        }
+        for x in &v[i..] {
+            tab[0][x.key() as usize] += 1;
+        }
+        for d in 0..256 {
+            let c: u32 = tab.iter().map(|h| h[d]).sum();
+            if c != 0 {
+                diff |= d as u64 ^ k0;
+                cnt[d & (m - 1)] += c;
+            }
+        }
+        if diff & !mask != 0 {
+            return false;
+        }
+        for c in cnt[m..].iter_mut() {
+            *c = 0;
+        }
+    } else if ways == 4 {
+        let (c0, rest) = cnt.split_at_mut(m);
+        let (c1, rest) = rest.split_at_mut(m);
+        let (c2, c3) = rest.split_at_mut(m);
+        let (octs, tail) = v.as_chunks::<8>();
+        for q in octs {
+            let k: [u64; 8] = std::array::from_fn(|t| q[t].key());
+            diff |= ((k[0] ^ k0) | (k[1] ^ k0) | (k[2] ^ k0) | (k[3] ^ k0))
+                | ((k[4] ^ k0) | (k[5] ^ k0) | (k[6] ^ k0) | (k[7] ^ k0));
+            // SAFETY: every digit is <= mask < m, the length of each table.
+            unsafe {
+                *c0.get_unchecked_mut((k[0] & mask) as usize) += 1;
+                *c1.get_unchecked_mut((k[1] & mask) as usize) += 1;
+                *c2.get_unchecked_mut((k[2] & mask) as usize) += 1;
+                *c3.get_unchecked_mut((k[3] & mask) as usize) += 1;
+                *c0.get_unchecked_mut((k[4] & mask) as usize) += 1;
+                *c1.get_unchecked_mut((k[5] & mask) as usize) += 1;
+                *c2.get_unchecked_mut((k[6] & mask) as usize) += 1;
+                *c3.get_unchecked_mut((k[7] & mask) as usize) += 1;
+            }
+        }
+        for x in tail {
+            diff |= x.key() ^ k0;
+            cnt[(x.key() & mask) as usize] += 1;
+        }
+    } else {
+        for x in v.iter() {
+            let k = x.key();
+            diff |= k ^ k0;
+            // SAFETY: the digit is <= mask < m <= cnt.len().
+            unsafe { *cnt.get_unchecked_mut((k & mask) as usize) += 1 };
+        }
+    }
+    if diff & !mask != 0 {
+        return false;
+    }
+    if ways == 4 {
+        for d in 0..m {
+            cnt[d] += cnt[m + d] + cnt[2 * m + d] + cnt[3 * m + d];
+        }
+    }
+    write_counts(v, prefix, m, cnt[..m].iter().copied());
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn wrapped(high: &mut Vec<u32>, m: usize, d: usize) {
+    if high.is_empty() {
+        *high = vec![0u32; m];
+    }
+    high[d] += 1 << 16;
+}
+
+#[inline(always)]
+fn write_counts<T: RadixKey>(v: &mut [T], prefix: u64, m: usize, counts: impl Iterator<Item = u32>) {
+    if v.len() < 8 * m {
+        write_runs::<T, 8>(v, prefix, counts);
+    } else {
+        write_runs::<T, 32>(v, prefix, counts);
+    }
+}
+
+#[inline(always)]
+fn write_runs<T: RadixKey, const W: usize>(v: &mut [T], prefix: u64, counts: impl Iterator<Item = u32>) {
+    let n = v.len();
+    let mut at = 0usize;
+    for (d, c) in counts.enumerate() {
+        let x = T::from_key(prefix | d as u64);
+        let end = at + c as usize;
+        if c as usize <= W && at + W <= n {
+            // Short run: one fixed-width store; later runs overwrite the excess.
+            v[at..at + W].fill(x);
+        } else {
+            v[at..end].fill(x);
+        }
+        at = end;
+    }
+}
+
+/// Input that is sorted except for a small share of keys: those are pulled
+/// out, sorted on their own and merged back. Returns false if the input does
+/// not look like that; `v` is then still a permutation of the input.
+fn nearly_sorted<T: RadixKey>(v: &mut [T], prefix: usize) -> bool {
+    let n = v.len();
+    let stride = (n - 1) / 256;
+    let mut descents = 0;
+    for i in 0..256 {
+        descents += (v[i * stride].key() > v[i * stride + 1].key()) as usize;
+        if descents > 16 {
+            return false;
+        }
+    }
+    let limit = n / 16;
+    let mut out: Vec<T> = Vec::new();
+    // The sorted prefix is kept as it is.
+    let mut kept = prefix;
+    let mut in_a_row = 0;
+    for i in kept..n {
+        let x = v[i];
+        let k = x.key();
+        if k >= v[kept - 1].key() {
+            if !out.is_empty() {
+                v[kept] = x;
+            }
+            kept += 1;
+            in_a_row = 0;
+            continue;
+        }
+        if out.len() >= limit {
+            // Too many. The gap v[kept..i] is exactly as long as `out`.
+            v[kept..i].copy_from_slice(&out);
+            return false;
+        }
+        if kept >= 2 && k >= v[kept - 2].key() {
+            // The previous key was the one out of place.
+            out.push(v[kept - 1]);
+            v[kept - 1] = x;
+            in_a_row = 0;
+            continue;
+        }
+        out.push(x);
+        in_a_row += 1;
+        if in_a_row == 8 {
+            // A long run of rejects means a few too-large keys were kept.
+            // Take those back out and look at the run again.
+            in_a_row = 0;
+            let mut run = [x; 8];
+            run.copy_from_slice(&out[out.len() - 8..]);
+            let mut low = run.map(|y| y.key());
+            low.sort_unstable();
+            let mut pop = 0;
+            while pop < 16 && pop < kept - 1 && v[kept - 1 - pop].key() > low[1] {
+                pop += 1;
+            }
+            if pop < 16 {
+                out.truncate(out.len() - 8);
+                out.extend_from_slice(&v[kept - pop..kept]);
+                kept -= pop;
+                for y in run {
+                    if y.key() >= v[kept - 1].key() {
+                        v[kept] = y;
+                        kept += 1;
+                    } else {
+                        out.push(y);
+                    }
+                }
+            }
+        }
+    }
+    sort(&mut out);
+    merge_back(v, kept, &out);
+    true
+}
+
+dispatch!(fn merge_back = merge_back_impl [T: RadixKey] [T] (v: &mut [T], kept: usize, out: &[T]) -> ());
+
+// Merges the sorted `out` into the sorted `v[..kept]`, filling `v` from the
+// back; runs of kept keys move as blocks. The insertion point is found by
+// stepping back 32 keys at a time and counting inside the last step, which
+// mispredicts far less than a binary search when the runs are short.
+#[inline(always)]
+fn merge_back_impl<T: RadixKey>(v: &mut [T], kept: usize, out: &[T]) {
+    let mut end = kept;
+    for j in (0..out.len()).rev() {
+        let k = out[j].key();
+        let mut hi = end;
+        let mut steps = 0;
+        while hi >= 32 && steps < 16 && v[hi - 32].key() > k {
+            hi -= 32;
+            steps += 1;
+        }
+        let p = if steps == 16 {
+            let mut step = 32;
+            while step <= hi && v[hi - step].key() > k {
+                step *= 2;
+            }
+            let lo = hi.saturating_sub(step);
+            lo + v[lo..hi].partition_point(|y| y.key() <= k)
+        } else {
+            let lo = hi.saturating_sub(32);
+            lo + v[lo..hi].iter().map(|y| (y.key() <= k) as usize).sum::<usize>()
+        };
+        v.copy_within(p..end, p + j + 1);
+        v[p + j] = out[j];
+        end = p;
+    }
+}
+
+#[inline(always)]
+fn sorted_prefix<T: RadixKey>(v: &mut [T]) -> usize {
+    let n = v.len();
+    if v[0].key() > v[1].key() {
+        if scan(v, |a, b| a >= b) {
+            v.reverse();
+            return n;
+        }
+        return 1;
+    }
+    let mut p = 1;
+    while p < n {
+        let end = (p + 128).min(n);
+        if !v[p - 1..end].windows(2).fold(true, |ok, w| ok & (w[0].key() <= w[1].key())) {
+            while v[p - 1].key() <= v[p].key() {
+                p += 1;
+            }
+            return p;
+        }
+        p = end;
+    }
+    n
+}
+
+#[inline(always)]
+fn presorted<T: RadixKey>(v: &mut [T]) -> bool {
+    sorted_prefix(v) == v.len()
+}
+
+/// True if `ok(v[i], v[i + 1])` holds for every neighbouring pair.
+#[inline(always)]
+fn scan<T: RadixKey>(v: &[T], ok: impl Fn(u64, u64) -> bool) -> bool {
+    let mut i = 0;
+    while i + 1 < v.len() {
+        let end = (i + 129).min(v.len());
+        if !v[i..end].windows(2).all(|w| ok(w[0].key(), w[1].key())) {
+            return false;
+        }
+        i = end - 1;
+    }
+    true
+}
+
+/// Samples 64 keys: true if there are few distinct values (many equal keys
+/// favour the std sort's equal-run handling).
+fn few_distinct<T: RadixKey>(v: &[T]) -> bool {
+    let stride = v.len() / 64;
+    let mut smp = [0u64; 64];
+    for (i, s) in smp.iter_mut().enumerate() {
+        *s = v[i * stride].key();
+    }
+    smp.sort_unstable();
+    1 + smp.windows(2).filter(|w| w[0] != w[1]).count() <= 24
+}
+
+// LSD radix sort over the low `bits` bits (at most 24), `P` passes of
+// balanced digit width (at most 8 bits).
+dispatch!(fn lsd = lsd_impl [T: RadixKey, const P: usize, const M: usize] [T, P, M] (v: &mut [T], bits: usize) -> bool);
+
+#[inline(always)]
+fn lsd_impl<T: RadixKey, const P: usize, const M: usize>(v: &mut [T], bits: usize) -> bool {
+    let n = v.len();
+    let w = bits.div_ceil(P);
+    let mask = (1u64 << w) - 1;
+    let mut hist = [[0usize; M]; P];
+    let (k0, mut diff) = (v[0].key(), 0u64);
+    for &x in v.iter() {
+        let k = x.key();
+        diff |= k ^ k0;
+        for q in 0..P {
+            // SAFETY: digit <= mask < M.
+            unsafe { *hist.get_unchecked_mut(q).get_unchecked_mut(((k >> (q * w)) & mask) as usize) += 1 };
+        }
+    }
+    if diff >> bits != 0 {
+        // The caller guessed the range from a sample and it is wider.
+        return false;
+    }
+    with_scratch_inline(n, #[inline(always)] |buf: &mut [T]| lsd_passes::<T, P, M>(v, buf, &mut hist, w, mask));
+    true
+}
+
+#[inline(always)]
+fn lsd_passes<T: RadixKey, const P: usize, const M: usize>(
+    v: &mut [T],
+    buf: &mut [T],
+    hist: &mut [[usize; M]; P],
+    w: usize,
+    mask: u64,
+) {
+    let n = v.len();
+    let mut in_v = true;
+    for q in 0..P {
+        let h = &mut hist[q];
+        if h.iter().any(|&c| c == n) {
+            continue;
+        }
+        let mut sum = 0;
+        for c in h.iter_mut() {
+            let t = *c;
+            *c = sum;
+            sum += t;
+        }
+        let (src, dst): (&[T], &mut [T]) =
+            if in_v { (&*v, &mut buf[..]) } else { (&buf[..], &mut *v) };
+        let shift = q * w;
+        for &x in src {
+            let d = ((x.key() >> shift) & mask) as usize;
+            // SAFETY: prefix sums keep every offset below n.
+            unsafe {
+                *dst.get_unchecked_mut(*h.get_unchecked(d)) = x;
+                *h.get_unchecked_mut(d) += 1;
+            }
+        }
+        in_v = !in_v;
+    }
+    if !in_v {
+        v.copy_from_slice(buf);
+    }
+}
+
+/// Insertion sort that gives up (returns false, slice still a permutation)
+/// once it has shifted more than `budget` elements.
+#[inline(always)]
+fn insertion_budget<T: RadixKey>(v: &mut [T], mut budget: usize) -> bool {
+    for i in 1..v.len() {
+        let x = v[i];
+        let k = x.key();
+        let mut j = i;
+        while j > 0 && v[j - 1].key() > k {
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        v[j] = x;
+        let moved = i - j;
+        if moved > budget {
+            return false;
+        }
+        budget -= moved;
+    }
+    true
+}
+
+fn clog2(x: usize) -> usize {
+    if x <= 1 { 0 } else { (usize::BITS - (x - 1).leading_zeros()) as usize }
+}
+
+/// Sorts `a` by its low `bits` bits. The result lands in `a` if `in_a`,
+/// else in `b`. `arena` holds the per-level counters.
+///
+/// Big slices are split by one MSD scatter into cache-sized buckets; each
+/// bucket is finished by `hot`.
+fn fast<T: RadixKey>(a: &mut [T], b: &mut [T], bits: usize, in_a: bool, arena: &mut [u32]) {
+    if a.len() <= HOT {
+        hot(a, b, bits, in_a, arena);
+    } else {
+        msd_step(a, b, bits, in_a, arena);
+    }
+}
+
+/// Largest length for `block_merge_sort` (its scratch lives on the stack).
+const MERGE_MAX: usize = 64;
+/// Network blocks plus merges only pay from this length (std wins below).
+const MERGE_MIN: usize = 48;
+/// Largest length for `small_radix` (stack scratch).
+const SMALL_RADIX_MAX: usize = 3072;
+
+/// Blocks of 32 by network, then bottom-up branch-free merges.
+fn block_merge_sort<T: RadixKey>(v: &mut [T]) {
+    let n = v.len();
+    debug_assert!(n > SMALL && n <= MERGE_MAX);
+    for block in v.chunks_mut(SMALL) {
+        if block.len() >= 2 {
+            network_sort(block);
+        }
+    }
+    let mut buf = [0u64; MERGE_MAX];
+    // SAFETY: T is a primitive of at most 8 bytes, buf is 8-aligned and
+    // holds MERGE_MAX >= n words.
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, n) };
+    let mut in_v = true;
+    let mut width = SMALL;
+    while width < n {
+        let (src, dst): (&[T], &mut [T]) = if in_v { (&*v, &mut *buf) } else { (&*buf, &mut *v) };
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            merge_runs(&src[start..mid], &src[mid..end], &mut dst[start..end]);
+            start = end;
+        }
+        in_v = !in_v;
+        width *= 2;
+    }
+    if !in_v {
+        v.copy_from_slice(buf);
+    }
+}
+
+/// Merges sorted `a` and `b` into `out`; the next key is picked by a select,
+/// so there is no data-dependent branch.
+fn merge_runs<T: RadixKey>(a: &[T], b: &[T], out: &mut [T]) {
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        let take_b = y.key() < x.key();
+        out[k] = if take_b { y } else { x };
+        i += !take_b as usize;
+        j += take_b as usize;
+        k += 1;
+    }
+    out[k..k + a.len() - i].copy_from_slice(&a[i..]);
+    let k = k + a.len() - i;
+    out[k..].copy_from_slice(&b[j..]);
+}
+
+// 65..=SMALL_RADIX_MAX keys: radix passes over the top ~log2(n) bits
+// between the keys and a stack buffer, then one insertion pass. No
+// allocation.
+dispatch!(fn small_radix = small_radix_impl [T: RadixKey] [T] (v: &mut [T], bits: usize) -> ());
+
+#[inline(always)]
+fn small_radix_impl<T: RadixKey>(v: &mut [T], bits: usize) {
+    let n = v.len();
+    // Resolve 14 bits from 200 keys and 16 from 1500: almost no insertion
+    // work is left.
+    let want = (clog2(n) + 1).max(match n {
+        0..200 => 0,
+        200..1500 => 14,
+        _ => 16,
+    }).min(bits);
+    let mut raw = [std::mem::MaybeUninit::<u64>::uninit(); SMALL_RADIX_MAX];
+    // SAFETY: T is a primitive of at most 8 bytes; raw is 8-aligned and
+    // holds SMALL_RADIX_MAX >= n words, all written before they are read.
+    let buf = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut T, n) };
+    if want <= 8 {
+        small_pass1::<T>(v, buf, bits, want);
+    } else {
+        small_pass2::<T>(v, buf, bits, want);
+    }
+}
+
+/// One scatter pass on the top `want` (<= 12) bits.
+#[inline(always)]
+fn small_pass1<T: RadixKey>(v: &mut [T], buf: &mut [T], bits: usize, want: usize) {
+    let shift = bits - want;
+    let mask = (1u64 << want) - 1;
+    let m = 1usize << want;
+    let mut hist = [0u32; 4096];
+    for &x in v.iter() {
+        // SAFETY: digit <= mask < m <= 4096.
+        unsafe { *hist.get_unchecked_mut(((x.key() >> shift) & mask) as usize) += 1 };
+    }
+    let mut sum = 0u32;
+    for c in hist[..m].iter_mut() {
+        let t = *c;
+        *c = sum;
+        sum += t;
+    }
+    for &x in v.iter() {
+        let d = ((x.key() >> shift) & mask) as usize;
+        // SAFETY: prefix sums keep every offset below n.
+        unsafe {
+            let p = hist.get_unchecked_mut(d);
+            *buf.get_unchecked_mut(*p as usize) = x;
+            *p += 1;
+        }
+    }
+    finish_impl(v, buf, false, true);
+}
+
+/// Two LSD passes over the top `want` (<= 16) bits.
+#[inline(always)]
+fn small_pass2<T: RadixKey>(v: &mut [T], buf: &mut [T], bits: usize, want: usize) {
+    let w = want.div_ceil(2);
+    let shift0 = bits.saturating_sub(2 * w);
+    let mask = (1u64 << w) - 1;
+    let mut hist = [[0u32; 256]; 2];
+    for &x in v.iter() {
+        let k = x.key() >> shift0;
+        // SAFETY: digit <= mask < 256.
+        unsafe {
+            *hist[0].get_unchecked_mut((k & mask) as usize) += 1;
+            *hist[1].get_unchecked_mut(((k >> w) & mask) as usize) += 1;
+        }
+    }
+    for q in 0..2 {
+        let h = &mut hist[q];
+        let mut sum = 0u32;
+        for c in h[..1 << w].iter_mut() {
+            let t = *c;
+            *c = sum;
+            sum += t;
+        }
+        let shift = shift0 + q * w;
+        let (src, dst): (&[T], &mut [T]) = if q == 0 { (&*v, &mut *buf) } else { (&*buf, &mut *v) };
+        for &x in src {
+            let d = ((x.key() >> shift) & mask) as usize;
+            // SAFETY: prefix sums keep every offset below n.
+            unsafe {
+                let p = h.get_unchecked_mut(d);
+                *dst.get_unchecked_mut(*p as usize) = x;
+                *p += 1;
+            }
+        }
+    }
+    finish_impl(v, buf, true, true);
+}
+
+fn leaf<T: RadixKey>(a: &mut [T], b: &mut [T], in_a: bool) {
+    if in_a {
+        network_sort(a);
+    } else {
+        b.copy_from_slice(a);
+        network_sort(b);
+    }
+}
+
+// One MSD scatter of `a` into `b`, then each bucket is sorted.
+dispatch!(fn msd_step = msd_step_impl [T: RadixKey] [T] (a: &mut [T], b: &mut [T], bits: usize, in_a: bool, arena: &mut [u32]) -> ());
+
+#[inline(always)]
+fn msd_step_impl<T: RadixKey>(a: &mut [T], b: &mut [T], bits: usize, in_a: bool, arena: &mut [u32]) {
+    let n = a.len();
+    // Skip high bits that every key in this slice shares.
+    let bits = if n > 1 << 18 {
+        bits
+    } else {
+        let k0 = a[0].key();
+        let diff = a.iter().fold(0u64, |d, &x| d | (x.key() ^ k0)) & (u64::MAX >> (64 - bits));
+        if diff == 0 {
+            if !in_a {
+                b.copy_from_slice(a);
+            }
+            return;
+        }
+        64 - diff.leading_zeros() as usize
+    };
+    // Aim for buckets of a few thousand keys (they fit in L1/L2).
+    let w = if n > HOT {
+        clog2(n >> if T::BYTES == 4 { 11 } else { 12 }).clamp(1, 8)
+    } else {
+        clog2(n).saturating_sub(2).clamp(3, 10)
+    }
+    .min(bits);
+    let m = 1usize << w;
+    let shift = bits - w;
+    let mask = (m - 1) as u64;
+    let mut heap: Vec<u32> = Vec::new();
+    let (cnt, rest): (&mut [u32], &mut [u32]) = if arena.len() >= m {
+        arena.split_at_mut(m)
+    } else {
+        heap.resize(m, 0);
+        (&mut heap[..], &mut [])
+    };
+    cnt.fill(0);
+    for &x in a.iter() {
+        // SAFETY: digit <= mask < m == cnt.len().
+        unsafe { *cnt.get_unchecked_mut(((x.key() >> shift) & mask) as usize) += 1 };
+    }
+    let (mut mx, mut sum) = (0u32, 0u32);
+    for c in cnt.iter_mut() {
+        let t = *c;
+        mx = mx.max(t);
+        *c = sum;
+        sum += t;
+    }
+    let mx = mx as usize;
+    if mx == n {
+        // Every key shares this digit.
+        fast(a, b, shift, in_a, rest);
+        return;
+    }
+    if mx * 4 > n * 3 {
+        // One bucket holds most keys: radix is not helping here.
+        a.sort_unstable_by_key(|x| x.key());
+        if !in_a {
+            b.copy_from_slice(a);
+        }
+        return;
+    }
+    for &x in a.iter() {
+        let d = ((x.key() >> shift) & mask) as usize;
+        // SAFETY: cnt[d] stays inside bucket d, which is inside 0..n.
+        unsafe {
+            let p = cnt.get_unchecked_mut(d);
+            *b.get_unchecked_mut(*p as usize) = x;
+            *p += 1;
+        }
+    }
+    // Data now in `b`, grouped by digit; cnt[d] is the end of bucket d.
+    if shift == 0 {
+        if in_a {
+            a.copy_from_slice(b);
+        }
+        return;
+    }
+    let mut lo = 0usize;
+    for d in 0..m {
+        let hi = cnt[d] as usize;
+        let k = hi - lo;
+        if k > SMALL {
+            if is_signed::<T>() {
+                // Keys of one bucket share their sign bit, so they sort the
+                // same as unsigned integers, without flipping it per key.
+                type U<T> = <T as private::Sealed>::Bits;
+                // SAFETY: `Bits` is the unsigned integer of T's size.
+                let (x, y) = unsafe {
+                    (
+                        std::slice::from_raw_parts_mut(b[lo..].as_mut_ptr() as *mut U<T>, k),
+                        std::slice::from_raw_parts_mut(a[lo..].as_mut_ptr() as *mut U<T>, k),
+                    )
+                };
+                fast(x, y, shift, !in_a, rest);
+            } else {
+                fast(&mut b[lo..hi], &mut a[lo..hi], shift, !in_a, rest);
+            }
+        } else if k > 1 {
+            leaf(&mut b[lo..hi], &mut a[lo..hi], !in_a);
+        } else if in_a && k == 1 {
+            a[lo] = b[lo];
+        }
+        lo = hi;
+    }
+}
+
+/// Sorts a cache-sized slice: stable LSD passes over its top ~log2(n)
+/// differing bits, then one fused copy-and-insertion pass.
+fn hot<T: RadixKey>(a: &mut [T], b: &mut [T], bits: usize, in_a: bool, arena: &mut [u32]) {
+    let n = a.len();
+    if bits == 0 {
+        if !in_a {
+            b.copy_from_slice(a);
+        }
+        return;
+    }
+    if n <= SMALL {
+        leaf(a, b, in_a);
+        return;
+    }
+    let rb = bits;
+    // Resolve about log2(n)+1 bits: roughly half a key per bucket.
+    let want = (clog2(n) + 1).min(rb);
+    if n >= 64 && want < rb && window_collides(a, rb - want, want) {
+        // The chosen bits do not spread the keys (clustered data): go MSD,
+        // which skips the constant bits first.
+        msd_step(a, b, rb, in_a, arena);
+        return;
+    }
+    if n <= 8192 && rb >= 16 {
+        // Two full 8-bit passes cost the same as two narrower ones and leave
+        // almost nothing for the insertion pass.
+        return hot_lsd::<T, 2, 256>(a, b, rb, 16, in_a, arena);
+    }
+    let passes = want.div_ceil(LSD_BITS).max(1);
+    let wide = want.div_ceil(passes) > 8;
+    match (passes, wide) {
+        (1, false) => hot_lsd::<T, 1, 256>(a, b, rb, want, in_a, arena),
+        (1, true) => hot_lsd::<T, 1, 1024>(a, b, rb, want, in_a, arena),
+        (2, false) => hot_lsd::<T, 2, 256>(a, b, rb, want, in_a, arena),
+        (2, true) => hot_lsd::<T, 2, 1024>(a, b, rb, want, in_a, arena),
+        (_, false) => hot_lsd::<T, 3, 256>(a, b, rb, want, in_a, arena),
+        (_, true) => hot_lsd::<T, 3, 1024>(a, b, rb, want, in_a, arena),
+    }
+}
+
+// `P` LSD passes of equal digit width over the top `want` of `rb` bits.
+dispatch!(fn hot_lsd = hot_lsd_impl [T: RadixKey, const P: usize, const M: usize] [T, P, M] (a: &mut [T], b: &mut [T], rb: usize, want: usize, in_a: bool, arena: &mut [u32]) -> ());
+
+#[inline(always)]
+fn hot_lsd_impl<T: RadixKey, const P: usize, const M: usize>(
+    a: &mut [T],
+    b: &mut [T],
+    rb: usize,
+    want: usize,
+    in_a: bool,
+    arena: &mut [u32],
+) {
+    let n = a.len();
+    let w = want.div_ceil(P);
+    let shift0 = rb.saturating_sub(P * w);
+    let mask = (1u64 << w) - 1;
+    let mut hist = [[0u32; M]; P];
+    for &x in a.iter() {
+        let k = x.key() >> shift0;
+        for q in 0..P {
+            // SAFETY: digit <= mask < M.
+            unsafe { *hist.get_unchecked_mut(q).get_unchecked_mut(((k >> (q * w)) & mask) as usize) += 1 };
+        }
+    }
+    // Skewed top digit: the bits chosen do not split the keys; go MSD.
+    if n > 64 && hist[P - 1].iter().any(|&c| c as usize * 2 > n) {
+        msd_step(a, b, rb, in_a, arena);
+        return;
+    }
+    let mut src_is_a = true;
+    for q in 0..P {
+        let h = &mut hist[q];
+        if h.iter().any(|&c| c as usize == n) {
+            continue;
+        }
+        let mut sum = 0u32;
+        for c in h.iter_mut() {
+            let t = *c;
+            *c = sum;
+            sum += t;
+        }
+        let shift = shift0 + q * w;
+        let (src, dst): (&[T], &mut [T]) = if src_is_a { (&*a, &mut *b) } else { (&*b, &mut *a) };
+        for &x in src {
+            let d = ((x.key() >> shift) & mask) as usize;
+            // SAFETY: prefix sums keep every offset below n.
+            unsafe {
+                let p = h.get_unchecked_mut(d);
+                *dst.get_unchecked_mut(*p as usize) = x;
+                *p += 1;
+            }
+        }
+        src_is_a = !src_is_a;
+    }
+    finish_impl(a, b, src_is_a, in_a);
+}
+
+/// Data sits in `a` if `src_is_a`, else in `b`. Finishes with an insertion
+/// pass into the wanted slice. The shift budget stops pathological inputs
+/// (many keys sharing the resolved bits) from going quadratic.
+#[inline(always)]
+fn finish_impl<T: RadixKey>(a: &mut [T], b: &mut [T], src_is_a: bool, in_a: bool) {
+    let budget = 4 * a.len() + 64;
+    match (src_is_a, in_a) {
+        (true, true) => {
+            if !insertion_budget(a, budget) {
+                give_up(a);
+            }
+        }
+        (false, false) => {
+            if !insertion_budget(b, budget) {
+                give_up(b);
+            }
+        }
+        (true, false) => {
+            if !insertion_from(a, b, budget) {
+                b.copy_from_slice(a);
+                give_up(b);
+            }
+        }
+        (false, true) => {
+            if !insertion_from(b, a, budget) {
+                a.copy_from_slice(b);
+                give_up(a);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn give_up<T: RadixKey>(v: &mut [T]) {
+    v.sort_unstable_by_key(|x| x.key());
+}
+
+/// Samples keys: true if distinct keys often share the same `want`-bit
+/// window at `shift` (clustered data), so a radix pass over that window
+/// would leave long unsorted runs. Equal keys do not count.
+fn window_collides<T: RadixKey>(a: &[T], shift: usize, want: usize) -> bool {
+    let s = if a.len() < 8192 { 32 } else { (a.len() / 64).clamp(64, 128) };
+    let stride = a.len() / s;
+    let mask = (1u64 << want) - 1;
+    // Direct-mapped table of (window, key) seen so far.
+    let mut win = [u64::MAX; 256];
+    let mut key = [0u64; 256];
+    let mut bad = 0;
+    for i in 0..s {
+        let k = a[i * stride].key();
+        let w = (k >> shift) & mask;
+        let h = (w.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+        if win[h] == w {
+            bad += (key[h] != k) as usize;
+        } else {
+            win[h] = w;
+            key[h] = k;
+        }
+    }
+    bad >= 2.max(s / 32)
+}
+
+/// Insertion sort of `src` into `dst` (same length); `src` is left as is.
+/// Gives up and returns false once it has shifted more than `budget` keys.
+#[inline(always)]
+fn insertion_from<T: RadixKey>(src: &[T], dst: &mut [T], mut budget: usize) -> bool {
+    for i in 0..src.len() {
+        let x = src[i];
+        let k = x.key();
+        let mut j = i;
+        while j > 0 && dst[j - 1].key() > k {
+            dst[j] = dst[j - 1];
+            j -= 1;
+        }
+        dst[j] = x;
+        let moved = i - j;
+        if moved > budget {
+            return false;
+        }
+        budget -= moved;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut x = seed | 1;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        }
+    }
+
+    fn check<T: RadixKey + Ord + std::fmt::Debug>(mut v: Vec<T>) {
+        let mut expect = v.clone();
+        expect.sort();
+        sort(&mut v);
+        assert_eq!(v, expect);
+    }
+
+    #[test]
+    fn wide_path_distributions() {
+        for n in [33usize, 1000, 100_000, 300_000] {
+            let mut r = rng(n as u64 + 9);
+            let mut cases: Vec<Vec<u64>> = vec![
+                (0..n).map(|_| r()).collect(),
+                (0..n).map(|_| r() & 0xFFFFF).collect(),
+                (0..n).map(|_| (r() % 1000) << 40 | (r() & 0xFFFFF)).collect(),
+                (0..n).map(|_| r() % 7).collect(),
+                (0..n).map(|_| { let s = r() % 60; r() >> s }).collect(),
+                (0..n as u64).collect(),
+                (0..n as u64).rev().collect(),
+                vec![u64::MAX; n],
+                (0..n).map(|i| if i % 2 == 0 { 0 } else { u64::MAX }).collect(),
+            ];
+            for v in cases.iter_mut() {
+                let mut e = v.clone();
+                e.sort();
+                let mut w = v.clone();
+                if w.len() > 32 && !presorted(&mut w) {
+                    let diff = w.iter().fold(0u64, |d, &x| d | (x ^ w[0]));
+                    if diff != 0 {
+                        wide_sort(&mut w, 64 - diff.leading_zeros() as usize);
+                        assert_eq!(w, e, "wide_sort n={n}");
+                    }
+                }
+                sort(v);
+                assert_eq!(*v, e, "sort n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn par_sort_matches() {
+        for n in [1000usize, 65_000, 150_000, 400_000, 1_000_000] {
+            let mut r = rng(n as u64 + 31);
+            let mut cases: Vec<Vec<u64>> = vec![
+                (0..n).map(|_| r()).collect(),
+                (0..n).map(|_| r() & 0xFFFFF).collect(),
+                (0..n).map(|_| (r() % 1000) << 40 | (r() & 0xFFFFF)).collect(),
+                (0..n).map(|_| r() % 7).collect(),
+                (0..n).map(|_| { let s = r() % 60; r() >> s }).collect(),
+                (0..n as u64).rev().collect(),
+            ];
+            for v in cases.iter_mut() {
+                let mut e = v.clone();
+                e.sort();
+                par_sort(v);
+                assert_eq!(*v, e, "par_sort n={n}");
+            }
+            let mut v: Vec<i64> = (0..n).map(|_| r() as i64).collect();
+            let mut e = v.clone();
+            e.sort();
+            par_sort(&mut v);
+            assert_eq!(v, e);
+            let mut v: Vec<u32> = (0..n).map(|_| r() as u32).collect();
+            let mut e = v.clone();
+            e.sort();
+            par_sort(&mut v);
+            assert_eq!(v, e);
+        }
+    }
+
+    #[test]
+    fn wide_signed() {
+        let mut r = rng(77);
+        for n in [40usize, 5000, 200_000] {
+            let mut v: Vec<i64> = (0..n).map(|_| r() as i64).collect();
+            let mut e = v.clone();
+            e.sort();
+            let diff = v.iter().fold(0u64, |d, &x| d | (x.key() ^ v[0].key()));
+            wide_sort(&mut v, 64 - diff.leading_zeros() as usize);
+            assert_eq!(v, e);
+        }
+    }
+
+    #[test]
+    fn networks_sort_all_zero_one_inputs() {
+        // 0-1 principle: a network that sorts every 0/1 input sorts everything.
+        for n in 2..=16usize {
+            for x in 0u32..(1 << n) {
+                let mut v: Vec<u8> = (0..n).map(|k| ((x >> k) & 1) as u8).collect();
+                network_sort(&mut v);
+                assert!(v.windows(2).all(|w| w[0] <= w[1]), "n={n} x={x:b}");
+            }
+        }
+    }
+
+    #[test]
+    fn networks_sort_random_up_to_32() {
+        let mut r = rng(4242);
+        for n in 2..=32usize {
+            for round in 0..2000 {
+                let range = [2u64, 5, 1 << 20, u64::MAX][round % 4];
+                let mut v: Vec<u64> = (0..n).map(|_| if range == u64::MAX { r() } else { r() % range }).collect();
+                let mut e = v.clone();
+                e.sort();
+                network_sort(&mut v);
+                assert_eq!(v, e, "n={n}");
+                let mut s: Vec<i16> = (0..n).map(|_| r() as i16).collect();
+                let mut es = s.clone();
+                es.sort();
+                network_sort(&mut s);
+                assert_eq!(s, es, "n={n} i16");
+            }
+        }
+    }
+
+    #[test]
+    fn insertion_passes() {
+        let mut r = rng(99);
+        for n in 0..300usize {
+            for range in [2u64, 7, 1000] {
+                let orig: Vec<u64> = (0..n).map(|_| r() % range).collect();
+                let mut want = orig.clone();
+                want.sort();
+                for budget in [0, 3, 40, usize::MAX] {
+                    let mut v = orig.clone();
+                    let done = insertion_budget(&mut v, budget);
+                    if done {
+                        assert_eq!(v, want);
+                    }
+                    v.sort();
+                    assert_eq!(v, want, "not a permutation");
+                    let mut d = vec![0u64; n];
+                    if insertion_from(&orig, &mut d, budget) {
+                        assert_eq!(d, want);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counting_all_types() {
+        let mut r = rng(7);
+        macro_rules! check {
+            ($t:ty) => {
+                for n in [128usize, 129, 300, 5000, 70_000, 600_003] {
+                    for range in [1u64, 2, 7, 250, 1000, 5000, 65_536] {
+                        for base in [0i128, <$t>::MIN as i128, <$t>::MAX as i128 - 65_535, -300] {
+                            let mut v: Vec<$t> = (0..n).map(|_| (base + (r() % range) as i128) as $t).collect();
+                            let mut e = v.clone();
+                            e.sort();
+                            sort(&mut v);
+                            assert_eq!(v, e, "{} n={n} range={range} base={base}", stringify!($t));
+                        }
+                    }
+                }
+            };
+        }
+        check!(u8);
+        check!(i8);
+        check!(u16);
+        check!(i16);
+        check!(u32);
+        check!(i32);
+        check!(u64);
+        check!(i64);
+        check!(usize);
+        check!(isize);
+    }
+
+    #[test]
+    fn nearly_sorted_inputs() {
+        let mut r = rng(11);
+        for n in [3073usize, 5000, 40_000, 300_000] {
+            for bad in [1usize, 3, n / 200, n / 40, n / 17, n / 12, n / 3] {
+                for shape in 0..4 {
+                    let mut v: Vec<i64> = (0..n).map(|_| r() as i64).collect();
+                    let mut e = v.clone();
+                    e.sort();
+                    match shape {
+                        0 => {
+                            v = e.clone();
+                            for _ in 0..bad {
+                                let (i, j) = (r() as usize % n, r() as usize % n);
+                                v.swap(i, j);
+                            }
+                        }
+                        1 => v[..n - bad].sort(),
+                        2 => v[bad..].sort(),
+                        _ => {
+                            v = e.clone();
+                            v[n - bad..].reverse();
+                        }
+                    }
+                    let mut p = v.clone();
+                    if !{ let pre = sorted_prefix(&mut p); pre == n || nearly_sorted(&mut p, pre) } {
+                        p.sort();
+                    }
+                    assert_eq!(p, e, "direct n={n} bad={bad} shape={shape}");
+                    sort(&mut v);
+                    assert_eq!(v, e, "sort n={n} bad={bad} shape={shape}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_cases() {
+        check::<u64>(vec![]);
+        check(vec![7u64]);
+        check(vec![2u8, 1]);
+        check(vec![5u32; 1000]);
+    }
+
+    #[test]
+    fn random_all_types() {
+        for n in [0, 1, 2, 63, 64, 65, 1000, 50_000] {
+            let mut r = rng(n as u64 + 1);
+            check((0..n).map(|_| r() as u8).collect());
+            check((0..n).map(|_| r() as u16).collect());
+            check((0..n).map(|_| r() as u32).collect());
+            check((0..n).map(|_| r()).collect());
+            check((0..n).map(|_| r() as i8).collect());
+            check((0..n).map(|_| r() as i16).collect());
+            check((0..n).map(|_| r() as i32).collect());
+            check((0..n).map(|_| r() as i64).collect());
+        }
+    }
+
+    #[test]
+    fn extremes_and_patterns() {
+        check(vec![i64::MIN, i64::MAX, 0, -1, 1, i64::MIN, i64::MAX]);
+        check((0..5000u64).collect());
+        check((0..5000u64).rev().collect());
+        check((0..5000i32).map(|x| -x).collect());
+        check((0..5000u64).map(|x| x % 7).collect());
+    }
+}

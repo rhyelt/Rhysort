@@ -1,0 +1,17 @@
+[package]
+name = "rhysort"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[dev-dependencies]
+criterion = "0.8.2"
+radsort = "0.1.1"
+rayon = "1.12.0"
+rdst = "0.20.14"
+voracious_radix_sort = { version = "2.1.10", features = ["voracious_multithread"] }
+
+[[bench]]
+name = "sort"
+harness = false
