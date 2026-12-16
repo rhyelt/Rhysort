@@ -164,7 +164,7 @@ function unlockAudio() {
   }
   audio.resume();
 }
-function tone(value, pan, delay = 0, length = 0.07, volume = 0.05) {
+function tone(value, pan, delay = 0, length = 0.07, volume = 0.25) {
   const t = audio.currentTime + delay;
   const osc = audio.createOscillator(), gain = audio.createGain(), side = audio.createStereoPanner();
   osc.type = "triangle";
@@ -186,7 +186,7 @@ function sounds(t) {
     if (p.at >= p.steps.length) {
       if (!p.chimed) {
         p.chimed = true;
-        [20, 32, 44].forEach((v, i) => tone(v, pan, i * 0.09, 0.25, 0.08));
+        [20, 32, 44].forEach((v, i) => tone(v, pan, i * 0.09, 0.25, 0.35));
       }
     } else if (p.marks.length && p.at !== p.heard && t - (p.beeped || 0) > 35) {
       p.heard = p.at; p.beeped = t;
