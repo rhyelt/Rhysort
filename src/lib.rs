@@ -100,6 +100,36 @@ pub fn sort<T: RadixKey>(v: &mut [T]) {
     // CPU feature check show up.
     let n = v.len();
     if n <= SMALL {
+        if n >= 8 && v[0] <= v[1] && v[1] <= v[2] && v[n - 2] <= v[n - 1] {
+            let descents: usize = v.windows(2).map(|w| (w[0] > w[1]) as usize).sum();
+            if descents == 0 {
+                return;
+            }
+            if descents <= 4 {
+                // Nearly sorted: insertion moves only the few keys out of place.
+                for i in 1..n {
+                    let x = v[i];
+                    let mut j = i;
+                    while j > 0 && v[j - 1] > x {
+                        v[j] = v[j - 1];
+                        j -= 1;
+                    }
+                    v[j] = x;
+                }
+                return;
+            }
+        }
+        if n >= 8 && v[0] <= v[1] && v[n - 2] > v[n - 1] {
+            // Up, then down to keys no smaller than the peak: one reversal.
+            let mut p = 2;
+            while p < n && v[p - 1] <= v[p] {
+                p += 1;
+            }
+            if v[p - 2] <= v[n - 1] && v[p - 1..].windows(2).fold(true, |ok, w| ok & (w[0] >= w[1])) {
+                v[p - 1..].reverse();
+                return;
+            }
+        }
         if n < 8 || !small_runs(v) {
             network_sort(v);
         }
@@ -206,6 +236,11 @@ fn sorted_by_runs<T: RadixKey>(v: &mut [T]) -> bool {
     }
     if p == 1 {
         v.reverse();
+        return true;
+    }
+    if v[p - 2] <= v[n - 1] {
+        // Every key from the peak onward is at least as large as those before it.
+        v[p - 1..].reverse();
         return true;
     }
     let mut space = [std::mem::MaybeUninit::<T>::uninit(); MID_MAX];
@@ -352,8 +387,11 @@ fn value_sort<T: RadixKey>(v: &mut [T]) -> bool {
     let s = n / 8;
     let (mut min, mut max) = (u64::MAX, 0u64);
     let mut sample = [0u64; 8];
+    let (mut last, mut rising) = (0u64, 0usize);
     for i in 0..8 {
         let k = v[i * s].key();
+        rising += (i > 0 && k > last) as usize;
+        last = k;
         sample[i] = k;
         min = min.min(k);
         max = max.max(k);
@@ -361,15 +399,47 @@ fn value_sort<T: RadixKey>(v: &mut [T]) -> bool {
     if max - min < 256 && dense_sort(v, min, max) {
         return true;
     }
+    if rising >= 6 && insert_nearly(v) {
+        return true;
+    }
     if n < 44 {
         return false;
     }
     // Repeated values are better counted: don't spend a pass finding that out.
+    // So are tight clusters and very different magnitudes, by the networks.
+    let range = max - min;
+    let near = range >> 24;
     let mut repeats = 0;
     for i in 1..8 {
-        repeats += sample[..i].contains(&sample[i]) as usize;
+        repeats += sample[..i].iter().fold(false, |hit, &k| hit | (k.abs_diff(sample[i]) <= near)) as usize;
     }
-    repeats < 2 && bucket_sort(v, min, max)
+    let wide = range >= 1 << 40;
+    repeats < if wide { 1 } else { 2 } && bucket_sort(v, min, max)
+}
+
+/// Insertion sort that gives up once it has moved more keys than nearly
+/// sorted input would need. `v` is left as some permutation of itself.
+#[inline(always)]
+fn insert_nearly<T: RadixKey>(v: &mut [T]) -> bool {
+    let n = v.len();
+    let mut budget = 7 * n;
+    for i in 1..n {
+        // SAFETY: 0 < j <= i < n == v.len() wherever v is indexed.
+        unsafe {
+            let x = *v.get_unchecked(i);
+            let mut j = i;
+            while j > 0 && *v.get_unchecked(j - 1) > x {
+                *v.get_unchecked_mut(j) = *v.get_unchecked(j - 1);
+                j -= 1;
+            }
+            *v.get_unchecked_mut(j) = x;
+            match budget.checked_sub(i - j) {
+                Some(left) => budget = left,
+                None => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Sorts spread-out keys by dropping each into a bucket by value. Only keys
@@ -406,7 +476,8 @@ fn bucket_sort<T: RadixKey>(v: &mut [T], min: u64, max: u64) -> bool {
         return false; // clearly uneven: give up before reading the rest
     }
     count!(32..n);
-    if shared > 2 * n {
+    // At small sizes the networks beat a bucket pass with much left to insert.
+    if shared > if n <= 54 { n * 3 / 4 } else { 2 * n } {
         return false;
     }
     let mut sum = 0u8;
@@ -914,7 +985,7 @@ fn piled_up<T: RadixKey>(v: &[T]) -> bool {
         let d = (v[i * stride].key() >> shift) as u8;
         seen[(d >> 6) as usize] |= 1 << (d & 63);
     }
-    seen.iter().map(|w| w.count_ones()).sum::<u32>() <= 10
+    seen.iter().map(|w| w.count_ones()).sum::<u32>() <= 13
 }
 
 dispatch!(fn piled_sort = piled_sort_impl [T: RadixKey] [T] (v: &mut [T]) -> ());
@@ -942,7 +1013,13 @@ fn piled_sort_impl<T: RadixKey>(v: &mut [T]) {
     let (lo, hi) = (sample[0].key(), sample[31].key());
     let shift = (64 - (hi - lo).leading_zeros() as usize).saturating_sub(clog2(buckets));
     let ranged = move |k: u64| ((k.clamp(lo, hi) - lo) >> shift) as usize & 255;
-    if !scatter_once(v, ranged) && !scatter_once(v, |k| log_digit(k, 1)) {
+    // Keys of very different magnitudes would all land in the first ranged bucket.
+    let skewed = lo < hi / 4096;
+    if !skewed && scatter_once(v, ranged) {
+        return;
+    }
+    let done = if n >= 512 { scatter_once(v, |k| log_digit(k, 2)) } else { scatter_once(v, |k| log_digit(k, 1)) };
+    if !done && !(skewed && scatter_once(v, ranged)) {
         v.sort_unstable();
     }
 }
@@ -1024,7 +1101,13 @@ fn scatter_once<T: RadixKey>(v: &mut [T], digit: impl Fn(u64) -> usize) -> bool 
                     network_sort(b);
                 }
             }
-            33..=MID_MAX => mid_sort_impl(&mut v[lo..hi]),
+            33..=MID_MAX => {
+                // A bucket is rarely in order already: try it by value first.
+                let b = &mut v[lo..hi];
+                if !value_sort(b) {
+                    mid_sort_impl(b);
+                }
+            }
             k if k <= 2 * MID_MAX => {
                 // Often two clusters that shared a bucket.
                 let b = &mut v[lo..hi];
