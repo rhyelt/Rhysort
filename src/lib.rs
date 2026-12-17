@@ -161,31 +161,34 @@ const MID_MAX: usize = 128;
 fn sorted_by_runs<T: RadixKey>(v: &mut [T]) -> bool {
     let n = v.len();
     let mut p = 1;
-    while p + 8 <= n {
-        let w = &v[p - 1..p + 8];
-        if !((w[0] <= w[1]) & (w[1] <= w[2]) & (w[2] <= w[3]) & (w[3] <= w[4])
-            & (w[4] <= w[5]) & (w[5] <= w[6]) & (w[6] <= w[7]) & (w[7] <= w[8]))
-        {
-            break;
+    let mut q;
+    if v[0] > v[1] {
+        // Only fully descending input can qualify now.
+        q = 2;
+    } else {
+        // Up, down, up again is neither a run nor an up-then-down sequence,
+        // and random input shows it within a few keys.
+        if n >= 4 && v[1] > v[2] && v[2] < v[3] {
+            return false;
         }
-        p += 8;
-    }
-    if p + 8 > n && n >= 9 {
-        // The last few pairs in one block that overlaps the previous one.
-        let w = &v[n - 9..];
-        if (w[0] <= w[1]) & (w[1] <= w[2]) & (w[2] <= w[3]) & (w[3] <= w[4])
-            & (w[4] <= w[5]) & (w[5] <= w[6]) & (w[6] <= w[7]) & (w[7] <= w[8])
-        {
+        p = 2;
+        while p + 8 <= n {
+            let w = &v[p - 1..p + 8];
+            if !((w[0] <= w[1]) & (w[1] <= w[2]) & (w[2] <= w[3]) & (w[3] <= w[4])
+                & (w[4] <= w[5]) & (w[5] <= w[6]) & (w[6] <= w[7]) & (w[7] <= w[8]))
+            {
+                break;
+            }
+            p += 8;
+        }
+        while p < n && v[p - 1] <= v[p] {
+            p += 1;
+        }
+        if p == n {
             return true;
         }
+        q = p + 1;
     }
-    while p < n && v[p - 1] <= v[p] {
-        p += 1;
-    }
-    if p == n {
-        return true;
-    }
-    let mut q = p;
     while q + 8 <= n {
         let w = &v[q - 1..q + 8];
         if !((w[0] >= w[1]) & (w[1] >= w[2]) & (w[2] >= w[3]) & (w[3] >= w[4])
@@ -194,14 +197,6 @@ fn sorted_by_runs<T: RadixKey>(v: &mut [T]) -> bool {
             break;
         }
         q += 8;
-    }
-    if q + 8 > n && n >= 9 {
-        let w = &v[n - 9..];
-        if (w[0] >= w[1]) & (w[1] >= w[2]) & (w[2] >= w[3]) & (w[3] >= w[4])
-            & (w[4] >= w[5]) & (w[5] >= w[6]) & (w[6] >= w[7]) & (w[7] >= w[8])
-        {
-            q = n;
-        }
     }
     while q < n && v[q - 1] >= v[q] {
         q += 1;
@@ -327,7 +322,7 @@ fn mid_sort_impl<T: RadixKey>(v: &mut [T]) {
     if sorted_by_runs(v) {
         return;
     }
-    if T::BYTES > 1 && (dense_sort(v) || (v.len() >= 44 && bucket_sort(v))) {
+    if T::BYTES > 1 && value_sort(v) {
         return;
     }
     let n = v.len();
@@ -348,27 +343,44 @@ fn mid_sort_impl<T: RadixKey>(v: &mut [T]) {
     network_merge(v);
 }
 
-/// Sorts 33..=MID_MAX spread-out keys by dropping each into a bucket by value
-/// and finishing with one insertion pass, which needs about one comparison
-/// per key. Returns false, with `v` untouched, if the keys pile into few
-/// buckets (duplicates, clusters, skew).
+/// Sorts 33..=MID_MAX keys by their values instead of by comparing them, if a
+/// sample of eight keys says that will work. Returns false, with `v`
+/// untouched, otherwise.
 #[inline(always)]
-fn bucket_sort<T: RadixKey>(v: &mut [T]) -> bool {
+fn value_sort<T: RadixKey>(v: &mut [T]) -> bool {
+    let n = v.len();
+    let s = n / 8;
+    let (mut min, mut max) = (u64::MAX, 0u64);
+    let mut sample = [0u64; 8];
+    for i in 0..8 {
+        let k = v[i * s].key();
+        sample[i] = k;
+        min = min.min(k);
+        max = max.max(k);
+    }
+    if max - min < 256 && dense_sort(v, min, max) {
+        return true;
+    }
+    if n < 44 {
+        return false;
+    }
+    // Repeated values are better counted: don't spend a pass finding that out.
+    let mut repeats = 0;
+    for i in 1..8 {
+        repeats += sample[..i].contains(&sample[i]) as usize;
+    }
+    repeats < 2 && bucket_sort(v, min, max)
+}
+
+/// Sorts spread-out keys by dropping each into a bucket by value. Only keys
+/// that share a bucket are ever compared. Returns false, with `v` untouched,
+/// if the keys pile into few buckets (duplicates, clusters, skew).
+#[inline(always)]
+fn bucket_sort<T: RadixKey>(v: &mut [T], min: u64, max: u64) -> bool {
     let n = v.len();
     let m = if n <= 64 { 128 } else { 256 };
-    // The bucket range comes from eight keys, widened a little. Keys outside
-    // it join the end buckets, so no full min / max pass is needed.
-    let s = n / 8;
-    let (mut min, mut max) = (v[0], v[0]);
-    for i in 1..8 {
-        let x = v[i * s];
-        if x < min {
-            min = x;
-        } else if x > max {
-            max = x;
-        }
-    }
-    let (min, max) = (min.key(), max.key());
+    // The bucket range is the sampled range, widened. Keys outside it join
+    // the end buckets, so no full min / max pass is needed.
     let pad = (max - min) / 3;
     let (lo, hi) = (min.saturating_sub(pad), max.saturating_add(pad));
     let shift = (64 - (hi - lo).leading_zeros() as usize).saturating_sub(8);
@@ -390,7 +402,7 @@ fn bucket_sort<T: RadixKey>(v: &mut [T]) -> bool {
         };
     }
     count!(..32);
-    if shared > 30 {
+    if shared > 24 {
         return false; // clearly uneven: give up before reading the rest
     }
     count!(32..n);
@@ -404,23 +416,46 @@ fn bucket_sort<T: RadixKey>(v: &mut [T]) -> bool {
         sum = sum.wrapping_add(t);
     }
     let mut raw = [std::mem::MaybeUninit::<T>::uninit(); MID_MAX];
+    // The bucket of the key at each position after the scatter.
+    let mut placed = [0u8; MID_MAX + 1];
     for (&x, &d) in v.iter().zip(digit.iter()) {
         // SAFETY: d < 256, and prefix sums keep every offset below n.
         unsafe {
             let p = ends.get_unchecked_mut(d as usize);
+            *placed.get_unchecked_mut(*p as usize + 1) = d;
             raw.get_unchecked_mut(*p as usize).write(x);
             *p += 1;
         }
     }
     // SAFETY: the scatter wrote every one of the first n slots.
-    let buf = unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const T, n) };
-    v[0] = buf[0];
-    for i in 1..n {
-        let x = buf[i];
-        let mut j = i;
-        // SAFETY: 0 < j <= i < n == v.len() wherever v is indexed.
+    v.copy_from_slice(unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const T, n) });
+    // Insertion sort, visiting only the positions that don't begin a bucket.
+    // Eight positions at a time: a zero byte in the XOR of neighbouring bucket
+    // numbers marks a key that shares its bucket with the key before it.
+    let mut same = 0u128;
+    for at in (0..n).step_by(8) {
+        // SAFETY: at + 9 <= MID_MAX + 1 == placed.len().
+        let (a, b) = unsafe {
+            let p = placed.as_ptr().add(at) as *const u64;
+            (p.read_unaligned(), (placed.as_ptr().add(at + 1) as *const u64).read_unaligned())
+        };
+        let x = u64::from_le(a ^ b);
+        let low = 0x7F7F_7F7F_7F7F_7F7Fu64;
+        let zero = !(((x & low) + low) | x | low);
+        let bits = (zero >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        same |= (bits as u128) << at;
+    }
+    let mut rest = same & (u128::MAX >> (128 - n)) & !1;
+    let starts = !rest;
+    while rest != 0 {
+        let i = rest.trailing_zeros() as usize;
+        rest &= rest - 1;
+        let first = 127 - (starts & ((1u128 << i) - 1)).leading_zeros() as usize;
+        // SAFETY: first < i < n == v.len(), and first <= j <= i throughout.
         unsafe {
-            while j > 0 && *v.get_unchecked(j - 1) > x {
+            let x = *v.get_unchecked(i);
+            let mut j = i;
+            while j > first && *v.get_unchecked(j - 1) > x {
                 *v.get_unchecked_mut(j) = *v.get_unchecked(j - 1);
                 j -= 1;
             }
@@ -434,18 +469,7 @@ fn bucket_sort<T: RadixKey>(v: &mut [T]) -> bool {
 /// them: no comparisons between keys and one write per key. Returns false,
 /// with `v` untouched, for wider input.
 #[inline(always)]
-fn dense_sort<T: RadixKey>(v: &mut [T]) -> bool {
-    let n = v.len();
-    // Eight keys first, so that ordinary wide input pays almost nothing.
-    let (mut min, mut max) = (u64::MAX, 0u64);
-    for i in 0..8 {
-        let k = v[i * (n / 8)].key();
-        min = min.min(k);
-        max = max.max(k);
-    }
-    if max - min >= 256 {
-        return false;
-    }
+fn dense_sort<T: RadixKey>(v: &mut [T], min: u64, max: u64) -> bool {
     // Count into a window of 256 values centred on the sample: one pass, and
     // nothing has been changed if a key turns out to lie outside it.
     // Clamped so that the window cannot wrap around past u64::MAX.
